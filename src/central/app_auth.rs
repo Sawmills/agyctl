@@ -2,6 +2,7 @@
 //! authenticated using short-lived access tokens from `agyctl-central` without storing refresh
 //! tokens in the developer machine's OS keyring.
 
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -134,6 +135,7 @@ pub fn render_systemd_units(binary_path: &str, interval_secs: u64) -> (String, S
     (service, timer)
 }
 
+#[cfg(target_os = "macos")]
 fn launchd_plist_path(paths: &AppPaths) -> PathBuf {
     paths
         .home_dir
