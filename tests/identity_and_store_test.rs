@@ -1,0 +1,177 @@
+use chrono::{Duration, Utc};
+use tempfile::TempDir;
+
+use agyctl::auth::identity::AccountIdentity;
+use agyctl::auth::keyring::{KeyringBackend, MemoryKeyring};
+use agyctl::auth::{AntigravityKeyringEnvelope, AuthMethod, GO_KEYRING_BASE64_PREFIX, OAuthToken};
+use agyctl::config::AppPaths;
+use agyctl::error::{IdentityError, StoreError};
+use agyctl::store::{PlanTier, ProfileStore, SaveOptions};
+
+fn make_paths(tmp: &TempDir) -> AppPaths {
+    AppPaths::from_roots(
+        tmp.path().to_path_buf(),
+        tmp.path().join(".agyctl"),
+        tmp.path().join(".gemini"),
+    )
+}
+
+fn make_envelope(
+    email: &str,
+    access: &str,
+    refresh: &str,
+    exp_mins: i64,
+) -> AntigravityKeyringEnvelope {
+    AntigravityKeyringEnvelope {
+        token: OAuthToken {
+            access_token: access.to_string(),
+            token_type: "Bearer".to_string(),
+            refresh_token: refresh.to_string(),
+            expiry: Some(Utc::now() + Duration::minutes(exp_mins)),
+            expires_in: Some(3599),
+        },
+        auth_method: "personal".to_string(),
+        id_token_email: email.to_string(),
+        writer_id: "test-writer".to_string(),
+    }
+}
+
+#[test]
+fn keyring_envelope_roundtrip_and_access_only_strips_refresh() {
+    let env = make_envelope("alice@example.com", "ya29.access", "1//0refresh", 45);
+    let raw = env.encode_keyring_raw().expect("encode");
+    assert!(raw.starts_with(GO_KEYRING_BASE64_PREFIX));
+
+    let decoded = AntigravityKeyringEnvelope::decode_keyring_raw(&raw).expect("decode");
+    assert_eq!(decoded, env);
+
+    let access_only = decoded.access_only();
+    assert_eq!(access_only.token.access_token, "ya29.access");
+    assert!(access_only.token.refresh_token.is_empty());
+}
+
+#[test]
+fn store_enforces_composite_identity_freshness_and_offline_switch() {
+    let tmp = TempDir::new().unwrap();
+    let store = ProfileStore::new(make_paths(&tmp));
+    let keyring = MemoryKeyring::empty();
+
+    let id_alice = AccountIdentity::new(
+        Some("sub-alice".into()),
+        Some("alice@example.com".into()),
+        None,
+        AuthMethod::Personal,
+        None,
+        None,
+    );
+    let env1 = make_envelope("alice@example.com", "tok-v1", "ref-alice", 60);
+    store
+        .save_profile(
+            "ultra-1",
+            Some("primary".into()),
+            id_alice.clone(),
+            PlanTier::Ultra,
+            env1,
+            SaveOptions {
+                allow_adopt: false,
+                redirect_existing: false,
+            },
+        )
+        .expect("save ultra-1");
+
+    // Proven conflict: Bob cannot overwrite Alice's alias even with allow_adopt=true!
+    let id_bob = AccountIdentity::new(
+        Some("sub-bob".into()),
+        Some("bob@example.com".into()),
+        None,
+        AuthMethod::Personal,
+        None,
+        None,
+    );
+    let err = store
+        .save_profile(
+            "ultra-1",
+            None,
+            id_bob.clone(),
+            PlanTier::Ultra,
+            make_envelope("bob@example.com", "tok-bob", "ref-bob", 90),
+            SaveOptions {
+                allow_adopt: true,
+                redirect_existing: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::Identity(IdentityError::Conflict { .. })
+    ));
+
+    // Stale token rejected even for same identity.
+    let stale_err = store
+        .save_profile(
+            "ultra-1",
+            None,
+            id_alice.clone(),
+            PlanTier::Ultra,
+            make_envelope("alice@example.com", "tok-old", "ref-alice", 10),
+            SaveOptions {
+                allow_adopt: false,
+                redirect_existing: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(stale_err, StoreError::StaleToken { .. }));
+
+    // Duplicate account under new alias: save refuses, login redirects to existing alias.
+    let dup_err = store
+        .save_profile(
+            "alice-dup",
+            None,
+            id_alice.clone(),
+            PlanTier::Ultra,
+            make_envelope("alice@example.com", "tok-v2", "ref-alice", 90),
+            SaveOptions {
+                allow_adopt: false,
+                redirect_existing: false,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        dup_err,
+        StoreError::Identity(IdentityError::DuplicateAccount { .. })
+    ));
+
+    let redirected = store
+        .save_profile(
+            "mistyped-alias",
+            None,
+            id_alice,
+            PlanTier::Ultra,
+            make_envelope("alice@example.com", "tok-v2", "ref-alice", 90),
+            SaveOptions {
+                allow_adopt: false,
+                redirect_existing: true,
+            },
+        )
+        .expect("login redirects to existing profile");
+    assert_eq!(redirected.alias, "ultra-1");
+    assert_eq!(redirected.envelope.token.access_token, "tok-v2");
+
+    // Offline switch updates keyring + active pointer + history.
+    store
+        .switch_active_offline("ultra-1", &keyring, "test-switch")
+        .expect("offline switch");
+    assert_eq!(keyring.read_active().unwrap().token.access_token, "tok-v2");
+    assert_eq!(
+        store.read_active_pointer().unwrap().unwrap().alias,
+        "ultra-1"
+    );
+    assert_eq!(store.read_history(10).unwrap().len(), 1);
+
+    // Rename updates active pointer as well.
+    store.rename("ultra-1", "ultra-main").unwrap();
+    assert_eq!(
+        store.read_active_pointer().unwrap().unwrap().alias,
+        "ultra-main"
+    );
+}
