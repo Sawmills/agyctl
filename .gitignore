@@ -1,5 +1,7 @@
 /target
 /Cargo.lock.bak
+/demo-video/node_modules
+/demo-video/out
 .DS_Store
 *.swp
 *.swo

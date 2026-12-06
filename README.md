@@ -13,6 +13,12 @@ Run multiple Google AI Ultra, Pro, and Enterprise Antigravity accounts across ma
 
 [Install](#install) · [Quick Start](#quick-start) · [Workflows](#workflows) · [How It Works](#how-it-works) · [Self-Hosting](#self-hosting-agyctl-central) · [Command Reference](#command-reference) · [Contributing](#contributing)
 
+<br />
+
+<img src="docs/assets/agyctl-demo.gif" alt="agyctl product walkthrough: dual-group usage, bucket-aware routing, loopback relay, banked resets, and agyctl-central" width="880" />
+
+<sub>Rendered programmatically with [Remotion](demo-video/) · [Watch full 1080p MP4](docs/assets/agyctl-demo.mp4) · [GitHub Social Banner (1280×640)](docs/assets/social-preview.png)</sub>
+
 </div>
 
 ---
@@ -384,6 +390,8 @@ Run `agyctl --help` or `agyctl <command> --help` for full flags and defaults.
 
 - [Glossary](GLOSSARY.md) — Canonical domain terms (`company user`, `account server`, `refresh owner`, `quota group`, `relay`, `app-auth`, `lease`, `loan`)
 - [Coding Standards](CODING_STANDARDS.md) — Deep-module design, typed error boundaries, and review rules
+- [Contributing Guide](CONTRIBUTING.md) — PR workflow, validation gates, and Remotion video rendering
+- [Security Policy](SECURITY.md) — Vulnerability reporting and vault/relay security model
 - [Architecture Decision Record 0001](docs/adr/0001-agyctl-architecture.md) — Protocol research and isolation design
 - [AGENTS.md](AGENTS.md) — Repository map and invariants for contributors and coding agents
 

@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a bug in agyctl, agyctl relay, app-auth, or agyctl-central
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. Run `agyctl ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Paste `agyctl --version`, `agy --version`, OS, and sanitized `agyctl doctor --json` output (never include tokens).
+    validations:
+      required: true
