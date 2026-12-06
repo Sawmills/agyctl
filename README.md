@@ -86,20 +86,27 @@ Both modes run through the same binary and coexist on a single machine.
 
 ## Install
 
-Install [Google Antigravity CLI (`agy`)](https://antigravity.google/download) first, then install `agyctl` (requires Rust `1.89+`):
+Install [Google Antigravity CLI (`agy`)](https://antigravity.google/download) first, then install `agyctl`:
 
-### Build and Install from Source
+### Homebrew (macOS & Linux)
 
 ```sh
-git clone https://github.com/Sawmills/agyctl.git
-cd agyctl
-cargo build --release --locked --bin agyctl --bin agyctl-central
-mkdir -p ~/.local/bin
-install -m 0755 target/release/agyctl ~/.local/bin/agyctl
-install -m 0755 target/release/agyctl-central ~/.local/bin/agyctl-central
+brew install Sawmills/tap/agyctl
+# Upgrade later:
+brew upgrade agyctl
 ```
 
-### Cargo Install
+Homebrew installs both `agyctl` and `agyctl-central`, plus zsh, bash, and fish completions automatically.
+
+### mise (Linux & macOS)
+
+```sh
+mise use -g github:Sawmills/agyctl@latest
+```
+
+### Cargo (from source)
+
+Requires Rust `1.89+`:
 
 ```sh
 cargo install --git https://github.com/Sawmills/agyctl --locked

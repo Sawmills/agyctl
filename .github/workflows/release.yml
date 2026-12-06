@@ -4,57 +4,100 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch: {}
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container || '' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
-            asset: agyctl_${{ github.ref_name }}_Darwin_arm64
-          - os: macos-15-intel
+            label: Darwin_arm64
+          - os: macos-15
             target: x86_64-apple-darwin
-            asset: agyctl_${{ github.ref_name }}_Darwin_x86_64
-          - os: ubuntu-latest
+            label: Darwin_x86_64
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            asset: agyctl_${{ github.ref_name }}_Linux_x86_64
+            label: Linux_x86_64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            asset: agyctl_${{ github.ref_name }}_Linux_arm64
+            label: Linux_arm64
+            container: ubuntu:22.04
     steps:
+      - name: Install Ubuntu 22.04 build prerequisites
+        if: matrix.container != ''
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends \
+            binutils build-essential ca-certificates curl git libssl-dev pkg-config
+
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
       - name: Build release binaries
         run: cargo build --release --locked --target ${{ matrix.target }} --bin agyctl --bin agyctl-central
-      - name: Package tarball and SHA-256
+
+      - name: Verify Linux arm64 GLIBC 2.35 baseline
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
+          set -euo pipefail
+          for name in agyctl agyctl-central; do
+            binary="target/${{ matrix.target }}/release/${name}"
+            highest="$(objdump -T "${binary}" | grep -oE 'GLIBC_[0-9.]+' | sort -V | tail -1)"
+            printf '%s requires %s\n' "${binary}" "${highest}"
+            if [[ "$(printf '%s\n' GLIBC_2.35 "${highest}" | sort -V | tail -1)" != GLIBC_2.35 ]]; then
+              echo "::error::${binary} requires ${highest}; maximum supported version is GLIBC_2.35"
+              exit 1
+            fi
+          done
+
+      - name: Package tarball and SHA-256
+        env:
+          TAG: ${{ github.ref_name }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
           mkdir -p dist
-          tar -C target/${{ matrix.target }}/release -czf "dist/${{ matrix.asset }}.tar.gz" agyctl agyctl-central
-          (cd dist && shasum -a 256 "${{ matrix.asset }}.tar.gz" > "${{ matrix.asset }}.tar.gz.sha256")
+          asset="agyctl_${TAG}_${LABEL}"
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/${asset}.tar.gz" agyctl agyctl-central
+          (cd dist && shasum -a 256 "${asset}.tar.gz" > "${asset}.tar.gz.sha256")
+
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset }}
+          name: agyctl_${{ matrix.label }}
           path: dist/*
 
   publish:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      - name: Print release SHA-256 checksums
+        run: |
+          cat artifacts/*.sha256
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
