@@ -26,11 +26,19 @@ pub enum LoansAction {
         hours: i64,
     },
     /// List active and recent loans.
-    List,
+    List {
+        /// Print JSON array for scripts and AI agents.
+        #[arg(long)]
+        json: bool,
+    },
     /// End an active loan by ID.
     End { loan_id: String },
     /// Show recent loan/account audit trail.
-    Audit,
+    Audit {
+        /// Print JSON array for scripts and AI agents.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -140,16 +148,54 @@ pub fn run_disconnect(paths: &AppPaths, forget: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn run_migrate(paths: &AppPaths, all: bool, remove_local: bool) -> Result<()> {
-    if !all {
-        bail!("pass --all to migrate all saved local profiles to agyctl-central");
+pub async fn run_migrate(
+    paths: &AppPaths,
+    alias: Option<&str>,
+    all: bool,
+    remove_local: bool,
+) -> Result<()> {
+    let conn = match ServerConnection::load(paths)? {
+        Some(c) => c,
+        None => {
+            bail!(
+                "not connected to an account server.\n\
+                 - To import your currently signed-in Antigravity login into local agyctl: run `agyctl save <alias>`\n\
+                 - To migrate local profiles onto an account server: run `agyctl connect --server https://YOUR-SERVER`, then `agyctl migrate --all`\n\
+                 - Run `agyctl quickstart migrate` for step-by-step instructions."
+            );
+        }
+    };
+
+    if !all && alias.is_none() {
+        let store = ProfileStore::new(paths.clone());
+        let saved: Vec<String> = store
+            .list()
+            .map(|list| list.into_iter().map(|p| p.alias).collect())
+            .unwrap_or_default();
+        if saved.is_empty() {
+            bail!(
+                "specify an alias (`agyctl migrate <alias>`) or `--all`.\n\
+                 No local profiles are saved yet — import your live login first with `agyctl save <alias>`."
+            );
+        }
+        bail!(
+            "specify an alias (`agyctl migrate <alias>`) or `--all`.\n\
+             Saved local profiles ready to migrate: {}",
+            saved.join(", ")
+        );
     }
-    let conn = require_connection(paths)?;
+
     let client = CentralClient::from_connection(&conn);
     let store = ProfileStore::new(paths.clone());
-    let profiles = store.list()?;
+    let profiles = if let Some(target) = alias {
+        vec![store.get(target)?]
+    } else {
+        store.list()?
+    };
     if profiles.is_empty() {
-        println!("No local profiles to migrate.");
+        println!(
+            "No local profiles to migrate. Run `agyctl save <alias>` to import your current live login first."
+        );
         return Ok(());
     }
     for prof in profiles {
@@ -171,15 +217,35 @@ pub async fn run_migrate(paths: &AppPaths, all: bool, remove_local: bool) -> Res
     Ok(())
 }
 
-pub async fn run_devices(paths: &AppPaths, revoke: Option<String>) -> Result<()> {
+pub async fn run_devices(paths: &AppPaths, revoke: Option<String>, json: bool) -> Result<()> {
     let conn = require_connection(paths)?;
     let client = CentralClient::from_connection(&conn);
     if let Some(id) = revoke {
         client.revoke_device(&id).await?;
-        println!("Revoked machine `{id}`.");
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schema_version": 1,
+                    "revoked": id,
+                }))?
+            );
+        } else {
+            println!("Revoked machine `{id}`.");
+        }
         return Ok(());
     }
     let devices = client.list_devices().await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "devices": devices,
+            }))?
+        );
+        return Ok(());
+    }
     let mut table = Table::new();
     table
         .load_preset(UTF8_FULL)
@@ -210,8 +276,18 @@ pub async fn run_loans(paths: &AppPaths, action: LoansAction) -> Result<()> {
                 loan.id
             );
         }
-        LoansAction::List => {
+        LoansAction::List { json } => {
             let loans = client.list_loans().await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": 1,
+                        "loans": loans,
+                    }))?
+                );
+                return Ok(());
+            }
             let mut table = Table::new();
             table.load_preset(UTF8_FULL).set_header(vec![
                 "Loan ID", "Alias", "Lender", "Borrower", "Expires", "Ended",
@@ -236,8 +312,19 @@ pub async fn run_loans(paths: &AppPaths, action: LoansAction) -> Result<()> {
             client.end_loan(&loan_id).await?;
             println!("Ended loan `{loan_id}`.");
         }
-        LoansAction::Audit => {
-            for ev in client.list_audit().await? {
+        LoansAction::Audit { json } => {
+            let events = client.list_audit().await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": 1,
+                        "events": events,
+                    }))?
+                );
+                return Ok(());
+            }
+            for ev in events {
                 println!(
                     "{}  {}  {}  {}  {}",
                     ev.timestamp.format("%Y-%m-%d %H:%M:%S"),

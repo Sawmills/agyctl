@@ -22,22 +22,56 @@ const CLI_STYLES: Styles = Styles::styled()
     .valid(AnsiColor::Green.on_default())
     .invalid(AnsiColor::Red.on_default().effects(Effects::BOLD));
 
+const ROOT_AFTER_HELP: &str = "\
+Quickstart & Common Workflows:
+  agyctl quickstart                         State-aware guide (import, add, migrate, resets, agents)
+  agyctl quickstart migrate                 How to import your live login or migrate to agyctl-central
+  agyctl save work                          Import your currently signed-in Antigravity login
+  agyctl login personal                     Add another Google account in an isolated login home
+  agyctl usage                              Show Gemini & 3P (Claude/GPT) quotas, credits, and resets
+  agyctl agy                                Launch agy on the least-loaded account with 429 recovery
+  agyctl agy --account work                 Pin one session via loopback relay (no keyring mutation)
+  agyctl doctor                             Diagnose agy CLI, keyring, relay CA, server, and ~/.gemini
+
+For AI Agents & Automation:
+  agyctl quickstart --json                  Offline machine-readable state, workflows & agent contract
+  agyctl status --json | doctor --json      Structured schema_version=1 outputs (no table scraping)
+  agyctl exec --account <alias> -- <cmd>    Pin a child process via relay without mutating global auth
+  Pass --yes (-y) for resets and --allow-billing / --allow-overage / --allow-resets explicitly.";
+
 #[derive(Parser)]
 #[command(
     name = "agyctl",
     about = "Manage multiple Google Antigravity accounts (agy CLI, Antigravity 2.0 App, IDE extensions, and SDK)",
     version,
     styles = CLI_STYLES,
-    after_help = "Examples:\n  agyctl status                             Show Gemini & Claude/GPT quotas and fleet pace\n  agyctl agy                                Launch agy on the least-loaded account for your model\n  agyctl agy --account ultra-2              Pin one session via loopback relay (no $HOME mutation)\n  agyctl switch                             Fuzzy-pick an account interactively\n  agyctl doctor                             Diagnose agy CLI, keyring, relay CA, server, and ~/.gemini"
+    after_help = ROOT_AFTER_HELP
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// State-aware interactive & agent-readable quickstart guide (import, add, migrate, usage, resets)
+    #[command(
+        visible_alias = "guide",
+        alias = "howto",
+        after_help = "Examples:\n  agyctl quickstart                 Full guide tailored to your current machine state\n  agyctl quickstart migrate         Step-by-step account import & server migration\n  agyctl quickstart add             Add, label, rename, or remove accounts\n  agyctl quickstart agents          AI agent contract, JSON commands & safety rules\n  agyctl quickstart --json          Machine-readable quickstart & detected state (offline)"
+    )]
+    Quickstart {
+        /// Optional topic filter (`migrate`, `add`, `usage`, `launch`, `server`, `agents`)
+        #[arg(value_enum)]
+        topic: Option<commands::quickstart::QuickstartTopic>,
+        /// Print versioned JSON (`schema_version: 1`) for AI agents and scripts
+        #[arg(long)]
+        json: bool,
+    },
     /// Launch `agy` with bucket-aware selection, relay pinning, and automatic 429 recovery
+    #[command(
+        after_help = "Examples:\n  agyctl agy                                    Auto-select least-loaded account for your model\n  agyctl agy --account work                     Pin one session via relay (does not switch keyring)\n  agyctl agy -- --model claude-sonnet-4-6       Select best 3P (Claude/GPT) account\n  agyctl agy --allow-resets                     Permit redeeming an eligible banked reset on 429"
+    )]
     Agy {
         /// Pin this launch to one account via loopback relay without switching global keyring
         #[arg(long, conflicts_with = "allow_resets")]
@@ -176,6 +210,9 @@ enum Commands {
         json: bool,
     },
     /// Sign into a Google Antigravity account in an isolated login home
+    #[command(
+        after_help = "Examples:\n  agyctl login personal                       Sign in via isolated home (never touches live keyring)\n  agyctl login personal --label \"AI Ultra\"    Attach a display label\n  agyctl login --local personal               Save locally even when connected to agyctl-central"
+    )]
     Login {
         alias: String,
         #[arg(long)]
@@ -186,7 +223,11 @@ enum Commands {
         #[arg(long)]
         local: bool,
     },
-    /// Save the currently signed-in OS keyring account as a local profile
+    /// Save (import) the currently signed-in OS keyring account as a local profile
+    #[command(
+        visible_alias = "import",
+        after_help = "Examples:\n  agyctl save                                 Import current live login (alias inferred from email)\n  agyctl save work --label \"Work Pro\"         Import current live login under alias `work`"
+    )]
     Save {
         alias: Option<String>,
         #[arg(long)]
@@ -274,10 +315,18 @@ enum Commands {
         forget: bool,
     },
     #[cfg(feature = "central")]
-    /// Migrate local profiles to `agyctl-central`
+    /// Migrate saved local profile(s) to `agyctl-central` (use `agyctl save` to import live login first)
+    #[command(
+        after_help = "Examples:\n  agyctl save work                            First: import your current live login locally\n  agyctl connect --server https://YOUR-SERVER Connect this machine to agyctl-central\n  agyctl migrate work                         Upload one saved profile (`work`) to the server\n  agyctl migrate --all                        Upload all saved local profiles to the server\n  agyctl migrate --all --remove-local         Upload all and remove local refresh tokens"
+    )]
     Migrate {
+        /// Optional single local profile alias to migrate (or pass `--all`)
+        #[arg(conflicts_with = "all")]
+        alias: Option<String>,
+        /// Migrate every saved local profile to `agyctl-central`
         #[arg(long)]
         all: bool,
+        /// Remove local copies after the server verifies the upload
         #[arg(long)]
         remove_local: bool,
     },
@@ -286,6 +335,9 @@ enum Commands {
     Devices {
         #[arg(long)]
         revoke: Option<String>,
+        /// Print versioned JSON (`schema_version: 1`)
+        #[arg(long)]
+        json: bool,
     },
     #[cfg(feature = "central")]
     /// Lend a server account to a teammate or audit active loans
@@ -339,7 +391,15 @@ pub async fn run() -> Result<i32> {
     let cli = Cli::parse();
     let paths = AppPaths::discover()?;
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        commands::quickstart::run(&paths, None, false)?;
+        return Ok(0);
+    };
+
+    match command {
+        Commands::Quickstart { topic, json } => {
+            commands::quickstart::run(&paths, topic, json)?;
+        }
         Commands::Agy {
             account,
             recovery_prompt,
@@ -514,11 +574,17 @@ pub async fn run() -> Result<i32> {
         #[cfg(feature = "central")]
         Commands::Disconnect { forget } => commands::central::run_disconnect(&paths, forget)?,
         #[cfg(feature = "central")]
-        Commands::Migrate { all, remove_local } => {
-            commands::central::run_migrate(&paths, all, remove_local).await?;
+        Commands::Migrate {
+            alias,
+            all,
+            remove_local,
+        } => {
+            commands::central::run_migrate(&paths, alias.as_deref(), all, remove_local).await?;
         }
         #[cfg(feature = "central")]
-        Commands::Devices { revoke } => commands::central::run_devices(&paths, revoke).await?,
+        Commands::Devices { revoke, json } => {
+            commands::central::run_devices(&paths, revoke, json).await?
+        }
         #[cfg(feature = "central")]
         Commands::Loans { action } => commands::central::run_loans(&paths, action).await?,
         #[cfg(feature = "central")]

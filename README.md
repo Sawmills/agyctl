@@ -128,10 +128,18 @@ mkdir -p ~/.config/fish/completions && agyctl completions fish > ~/.config/fish/
 
 ## Quick Start
 
+Run `agyctl quickstart` (or bare `agyctl`) at any time for a fast, offline, state-aware guide tailored to your current machine—or pass `--json` when calling `agyctl` from an AI agent or script:
+
+```sh
+agyctl quickstart             # State-aware guide (detects live login, profiles, server)
+agyctl quickstart migrate     # Step-by-step account import & agyctl-central migration
+agyctl quickstart --json      # Machine-readable state, workflows & agent contract
+```
+
 ### Local Profiles (Single Machine)
 
 ```sh
-agyctl save ultra-1           # Capture your currently signed-in keyring account
+agyctl save ultra-1           # Import your currently signed-in keyring account (alias: `import`)
 agyctl login ultra-2          # Add a second Google AI Ultra/Pro account in an isolated home
 agyctl usage                  # Inspect live Gemini + Claude/GPT 5h/weekly bars and resets
 agyctl status                 # Compare dual-group usage, AI credits, and fleet pace
@@ -375,12 +383,13 @@ kustomize build deploy/k8s/overlays/staging
 
 | Group | Commands |
 | --- | --- |
-| **Daily and Launching** | `agy`, `usage` (`--account`, `--all`, `--watch`, `--json`), `status` (`--watch`, `--json`, `--group`), `use` (`--history`), `switch`, `whoami`, `doctor` |
-| **Accounts and Profiles** | `list`, `login`, `save`, `rename`, `label`, `remove` |
-| **Resets and Credits** | `resets` (`--redeem`, `--claim`, `--within-days`), `reset` (`--reset-id`, `-y`), `credits` |
-| **Relay, Exec, and Telemetry** | `relay` (`start`, `ca-path`, `inspect`), `exec`, `acp`, `rate`, `statusline` (`--install`, `--ingest`) |
-| **Account Server and Team** | `connect`, `disconnect`, `migrate`, `devices`, `loans` (`lend`, `list`, `end`, `audit`), `lease` (`acquire`, `list`, `release`), `app-auth` (`enable`, `status`, `refresh`, `disable`) |
-| **Maintenance and Tooling** | `state cap`, `sync` (`export`, `import`), `completions` |
+| **Quickstart and Guidance** | `quickstart` (`guide`, `migrate\|add\|usage\|launch\|server\|agents`, `--json`), `doctor` (`--json`) |
+| **Daily and Launching** | `agy`, `usage` (`--account`, `--all`, `--watch`, `--json`), `status` (`--watch`, `--json`, `--group`), `use` (`--history`), `switch`, `whoami` |
+| **Accounts and Profiles** | `list` (`--json`), `login`, `save` (`import`), `rename`, `label`, `remove` |
+| **Resets and Credits** | `resets` (`--redeem`, `--claim`, `--within-days`, `--json`), `reset` (`--reset-id`, `-y`), `credits` (`--json`) |
+| **Relay, Exec, and Telemetry** | `relay` (`start`, `ca-path`, `inspect`), `exec`, `acp`, `rate` (`--json`), `statusline` (`--install`, `--ingest`) |
+| **Account Server and Team** | `connect`, `disconnect`, `migrate` (`[alias]`, `--all`, `--remove-local`), `devices` (`--json`), `loans` (`lend`, `list --json`, `end`, `audit --json`), `lease` (`acquire`, `list`, `release`), `app-auth` (`enable`, `status`, `refresh`, `disable`) |
+| **Maintenance and Tooling** | `state cap` (`--json`), `sync` (`export`, `import`), `completions` |
 
 Run `agyctl --help` or `agyctl <command> --help` for full flags and defaults.
 

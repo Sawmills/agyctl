@@ -4,7 +4,7 @@ use std::io::IsTerminal;
 
 /// Returns true if ANSI color output should be enabled for stdout.
 pub fn use_color() -> bool {
-    std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
+    std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()) && std::io::stdout().is_terminal()
 }
 
 pub fn green(s: &str) -> String {

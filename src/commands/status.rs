@@ -150,7 +150,7 @@ async fn render_once(paths: &AppPaths, opts: &StatusOptions) -> Result<()> {
 
     if candidates.is_empty() {
         println!(
-            "No accounts found. Run `agyctl login <alias>`, `agyctl save`, or `agyctl connect --server <URL>`."
+            "No accounts found. Run `agyctl save <alias>` to import your live login, `agyctl login <alias>` to add an account, or `agyctl quickstart` for a guided walkthrough."
         );
         return Ok(());
     }

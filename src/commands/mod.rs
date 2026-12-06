@@ -6,6 +6,7 @@ pub mod central;
 pub mod exec;
 pub mod ops;
 pub mod profiles;
+pub mod quickstart;
 pub mod resets;
 pub mod status;
 
