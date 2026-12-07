@@ -273,10 +273,205 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
     );
     let ok = no_redirect
         .post(format!("{base_url}/v1/enroll/approve"))
-        .header("cookie", cookie)
+        .header("cookie", &cookie)
         .json(&serde_json::json!({ "user_code": start.user_code }))
         .send()
         .await
         .unwrap();
     assert!(ok.status().is_success());
+
+    // Static dashboard assets and authenticated dashboard + partial + CSRF actions work end-to-end.
+    let css = no_redirect
+        .get(format!("{base_url}/assets/dashboard.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(css.status(), reqwest::StatusCode::OK);
+    assert!(css.text().await.unwrap().contains("--gemini:"));
+
+    let js = no_redirect
+        .get(format!("{base_url}/assets/dashboard.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js.status(), reqwest::StatusCode::OK);
+    assert!(js.text().await.unwrap().contains("refreshDashboard"));
+
+    // Unauthenticated `/dashboard/partial` returns 401.
+    let unauth_partial = no_redirect
+        .get(format!("{base_url}/dashboard/partial"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_partial.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Authenticated `/` renders Mission Control dashboard with strict CSP & onboarding.
+    let authed_dash = no_redirect
+        .get(format!("{base_url}/"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authed_dash.status(), reqwest::StatusCode::OK);
+    assert!(
+        authed_dash
+            .headers()
+            .contains_key("content-security-policy")
+    );
+    let html = authed_dash.text().await.unwrap();
+    assert!(html.contains("agyctl-central"));
+    assert!(html.contains("amir@sawmills.ai"));
+
+    // Upload an account via the approved machine so we can test interactive UI mutations.
+    let poll = unauth.poll_enrollment(&start.code).await.unwrap();
+    let amir_client = CentralClient::from_connection(&ServerConnection {
+        server_url: base_url.clone(),
+        user: poll.user.unwrap(),
+        machine_name: "forged-laptop".into(),
+        machine_token: poll.token.unwrap(),
+        connected_at: Utc::now(),
+    });
+    let env = AntigravityKeyringEnvelope {
+        token: OAuthToken {
+            access_token: "ya29.ui-test".into(),
+            token_type: "Bearer".into(),
+            refresh_token: "1//0never-exposed".into(),
+            expiry: Some(Utc::now() + Duration::minutes(45)),
+            expires_in: Some(3599),
+        },
+        auth_method: "personal".into(),
+        id_token_email: "amir-ultra@gmail.com".into(),
+        writer_id: "test".into(),
+    };
+    let id = AccountIdentity::new(
+        Some("sub-ui-1".into()),
+        Some("amir-ultra@gmail.com".into()),
+        None,
+        AuthMethod::Personal,
+        None,
+        None,
+    );
+    amir_client
+        .upsert_account("ultra-main", None, id, PlanTier::Ultra, env, false)
+        .await
+        .unwrap();
+
+    // Cross-origin POST is rejected with 403.
+    let bad_origin = no_redirect
+        .post(format!("{base_url}/ui/accounts/label"))
+        .header("cookie", &cookie)
+        .header("origin", "https://evil.example")
+        .form(&[
+            ("csrf", "csrf_123"),
+            ("alias", "ultra-main"),
+            ("label", "hacked"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Bad CSRF token is rejected with 403.
+    let bad_csrf = no_redirect
+        .post(format!("{base_url}/ui/accounts/label"))
+        .header("cookie", &cookie)
+        .header("origin", &base_url)
+        .form(&[
+            ("csrf", "wrong_csrf"),
+            ("alias", "ultra-main"),
+            ("label", "hacked"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Valid same-origin CSRF label, rename, loan create/end, lease release, and delete work!
+    let label_resp = no_redirect
+        .post(format!("{base_url}/ui/accounts/label"))
+        .header("cookie", &cookie)
+        .header("origin", &base_url)
+        .form(&[
+            ("csrf", "csrf_123"),
+            ("alias", "ultra-main"),
+            ("label", "Primary Ultra"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert!(label_resp.status().is_redirection());
+
+    let rename_resp = no_redirect
+        .post(format!("{base_url}/ui/accounts/rename"))
+        .header("cookie", &cookie)
+        .header("origin", &base_url)
+        .form(&[
+            ("csrf", "csrf_123"),
+            ("alias", "ultra-main"),
+            ("new_alias", "ultra-primary"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert!(rename_resp.status().is_redirection());
+
+    let loan_resp = no_redirect
+        .post(format!("{base_url}/ui/loans/create"))
+        .header("cookie", &cookie)
+        .header("origin", &base_url)
+        .form(&[
+            ("csrf", "csrf_123"),
+            ("alias", "ultra-primary"),
+            ("borrower_user", "teammate@sawmills.ai"),
+            ("duration_hours", "12"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert!(loan_resp.status().is_redirection());
+
+    // Partial refresh shows renamed account, updated label, and teammate loan (never refresh token).
+    let partial = no_redirect
+        .get(format!("{base_url}/dashboard/partial"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial.status(), reqwest::StatusCode::OK);
+    let partial_html = partial.text().await.unwrap();
+    assert!(partial_html.contains("ultra-primary"));
+    assert!(partial_html.contains("Primary Ultra"));
+    assert!(partial_html.contains("teammate@sawmills.ai"));
+    assert!(!partial_html.contains("1//0never-exposed"));
+
+    // Soft-delete requires exact alias confirmation.
+    let bad_confirm = no_redirect
+        .post(format!("{base_url}/ui/accounts/delete"))
+        .header("cookie", &cookie)
+        .header("origin", &base_url)
+        .form(&[
+            ("csrf", "csrf_123"),
+            ("alias", "ultra-primary"),
+            ("confirm", "wrong-alias"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert!(bad_confirm.status().is_redirection());
+    assert_eq!(amir_client.list_accounts().await.unwrap().len(), 1);
+
+    let good_delete = no_redirect
+        .post(format!("{base_url}/ui/accounts/delete"))
+        .header("cookie", &cookie)
+        .header("origin", &base_url)
+        .form(&[
+            ("csrf", "csrf_123"),
+            ("alias", "ultra-primary"),
+            ("confirm", "ultra-primary"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert!(good_delete.status().is_redirection());
+    assert!(amir_client.list_accounts().await.unwrap().is_empty());
 }

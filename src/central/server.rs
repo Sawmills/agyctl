@@ -13,7 +13,10 @@ use uuid::Uuid;
 
 use crate::auth::AntigravityKeyringEnvelope;
 use crate::auth::identity::{AccountIdentity, verify_replacement};
-use crate::central::dashboard::{DashboardContext, render_dashboard_html};
+use crate::central::dashboard::{
+    DashboardContext, DashboardSnapshot, SCRIPT_JS, STYLE_CSS, render_dashboard_html,
+    render_dashboard_partial,
+};
 use crate::central::owner::RefreshOwner;
 use crate::central::sso::{
     OIDC_COOKIE_NAME, SESSION_COOKIE_NAME, SsoManager, clear_cookie, encode_query_component,
@@ -63,6 +66,9 @@ impl IntoResponse for CentralError {
 pub fn build_router(state: Arc<CentralAppState>) -> Router {
     Router::new()
         .route("/", get(dashboard_handler))
+        .route("/dashboard/partial", get(dashboard_partial_handler))
+        .route("/assets/dashboard.css", get(dashboard_css_handler))
+        .route("/assets/dashboard.js", get(dashboard_js_handler))
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
         // Google Workspace OIDC SSO & browser enrollment approval
@@ -70,6 +76,17 @@ pub fn build_router(state: Arc<CentralAppState>) -> Router {
         .route("/auth/callback", get(auth_callback_handler))
         .route("/auth/logout", post(auth_logout_handler))
         .route("/enroll/approve", post(browser_enroll_approve))
+        // Browser dashboard actions (CSRF + same-origin guarded)
+        .route("/ui/accounts/refresh", post(ui_refresh_account))
+        .route("/ui/accounts/refresh-all", post(ui_refresh_all_accounts))
+        .route("/ui/accounts/label", post(ui_label_account))
+        .route("/ui/accounts/rename", post(ui_rename_account))
+        .route("/ui/accounts/delete", post(ui_delete_account))
+        .route("/ui/accounts/reset", post(ui_claim_reset))
+        .route("/ui/loans/create", post(ui_create_loan))
+        .route("/ui/loans/end", post(ui_end_loan))
+        .route("/ui/leases/release", post(ui_release_lease))
+        .route("/ui/machines/revoke", post(ui_revoke_machine))
         // Machine enrollment & devices
         .route("/v1/enroll/start", post(enroll_start))
         .route("/v1/enroll/poll/{code}", get(enroll_poll))
@@ -122,10 +139,112 @@ async fn ready_handler(State(st): State<Arc<CentralAppState>>) -> impl IntoRespo
     }
 }
 
+const DASHBOARD_CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const DEV_LOCAL_CSRF: &str = "dev-local-csrf";
+
+fn apply_html_security_headers(resp: &mut Response) {
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(DASHBOARD_CSP),
+    );
+}
+
+async fn dashboard_css_handler() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        STYLE_CSS,
+    )
+}
+
+async fn dashboard_js_handler() -> impl IntoResponse {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        SCRIPT_JS,
+    )
+}
+
 #[derive(Deserialize)]
 struct DashboardQuery {
     enroll: Option<String>,
     approved: Option<String>,
+    notice: Option<String>,
+    error: Option<String>,
+}
+
+struct DashboardData {
+    accounts: Vec<ServerAccountRecord>,
+    leases: Vec<SoftLeaseRecord>,
+    loans: Vec<LoanRecord>,
+    machines: Vec<MachineRecord>,
+    audit: Vec<AuditEvent>,
+}
+
+async fn load_dashboard_data(st: &CentralAppState, user: Option<&str>) -> DashboardData {
+    let accounts = match user {
+        Some(email) => st
+            .store
+            .list_accounts_for_user(email)
+            .await
+            .unwrap_or_default(),
+        None => st.store.list_all_accounts().await.unwrap_or_default(),
+    };
+    let effective_user = user.or_else(|| accounts.first().map(|a| a.owner_user.as_str()));
+    let loans = match effective_user {
+        Some(email) => st
+            .store
+            .list_loans_for_user(email)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let machines = match effective_user {
+        Some(email) => st.store.list_machines(email).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let audit = match effective_user {
+        Some(email) => st.store.list_audit(email, 25).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let all_leases = st.store.list_active_leases().await.unwrap_or_default();
+    let leases = match user {
+        Some(email) => all_leases
+            .into_iter()
+            .filter(|l| {
+                l.holder_user.eq_ignore_ascii_case(email)
+                    || accounts.iter().any(|a| a.id == l.account_id)
+            })
+            .collect(),
+        None => all_leases,
+    };
+    DashboardData {
+        accounts,
+        leases,
+        loans,
+        machines,
+        audit,
+    }
 }
 
 async fn dashboard_handler(
@@ -146,40 +265,611 @@ async fn dashboard_handler(
         None => None,
     };
 
-    let accounts = match &session {
-        Some(sess) => st
-            .store
-            .list_accounts_for_user(&sess.email)
-            .await
-            .unwrap_or_default(),
-        None => st.store.list_all_accounts().await.unwrap_or_default(),
-    };
-    let loans = match &session {
-        Some(sess) => st
-            .store
-            .list_loans_for_user(&sess.email)
-            .await
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let leases = st.store.list_active_leases().await.unwrap_or_default();
-    let notice = query.approved.as_deref().map(|code| {
+    let data = load_dashboard_data(&st, session.as_ref().map(|s| s.email.as_str())).await;
+    let approved_notice = query.approved.as_deref().map(|code| {
         format!("Approved machine enrollment for code {code}. You may return to your terminal.")
     });
+    let notice = query.notice.as_deref().or(approved_notice.as_deref());
+    let csrf_token = session
+        .as_ref()
+        .map(|s| s.csrf.as_str())
+        .unwrap_or(DEV_LOCAL_CSRF);
 
-    Html(render_dashboard_html(
-        &accounts,
-        &leases,
-        &loans,
-        st.store.store_mode(),
-        &DashboardContext {
-            signed_in_user: session.as_ref().map(|s| s.email.as_str()),
-            csrf_token: session.as_ref().map(|s| s.csrf.as_str()),
-            enroll_code: query.enroll.as_deref(),
-            notice: notice.as_deref(),
+    let snap = DashboardSnapshot {
+        accounts: &data.accounts,
+        leases: &data.leases,
+        loans: &data.loans,
+        machines: &data.machines,
+        audit: &data.audit,
+        store_mode: st.store.store_mode(),
+        public_url: &st.public_url,
+        server_time: Utc::now(),
+    };
+    let ctx = DashboardContext {
+        signed_in_user: session.as_ref().map(|s| s.email.as_str()),
+        csrf_token,
+        enroll_code: query.enroll.as_deref(),
+        enroll_machine_name: None,
+        notice,
+        error: query.error.as_deref(),
+    };
+
+    let mut resp = Html(render_dashboard_html(&snap, &ctx)).into_response();
+    apply_html_security_headers(&mut resp);
+    resp
+}
+
+async fn dashboard_partial_handler(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Query(query): Query<DashboardQuery>,
+) -> Response {
+    let session = match &st.sso {
+        Some(sso) => match sso.verify_session(&headers, &st.vault) {
+            Some(sess) => Some(sess),
+            None => return StatusCode::UNAUTHORIZED.into_response(),
         },
-    ))
-    .into_response()
+        None => None,
+    };
+
+    let data = load_dashboard_data(&st, session.as_ref().map(|s| s.email.as_str())).await;
+    let csrf_token = session
+        .as_ref()
+        .map(|s| s.csrf.as_str())
+        .unwrap_or(DEV_LOCAL_CSRF);
+    let snap = DashboardSnapshot {
+        accounts: &data.accounts,
+        leases: &data.leases,
+        loans: &data.loans,
+        machines: &data.machines,
+        audit: &data.audit,
+        store_mode: st.store.store_mode(),
+        public_url: &st.public_url,
+        server_time: Utc::now(),
+    };
+    let ctx = DashboardContext {
+        signed_in_user: session.as_ref().map(|s| s.email.as_str()),
+        csrf_token,
+        enroll_code: query.enroll.as_deref(),
+        enroll_machine_name: None,
+        notice: None,
+        error: None,
+    };
+
+    let mut resp = Html(render_dashboard_partial(&snap, &ctx)).into_response();
+    apply_html_security_headers(&mut resp);
+    resp
+}
+
+fn check_same_origin(st: &CentralAppState, headers: &HeaderMap) -> Result<(), CentralError> {
+    let expected = reqwest::Url::parse(&st.public_url)
+        .map_err(|_| CentralError::Storage("invalid public_url".into()))?;
+    if let Some(raw_origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let parsed = reqwest::Url::parse(raw_origin)
+            .map_err(|_| CentralError::Forbidden("invalid Origin header".into()))?;
+        if parsed.origin() != expected.origin() {
+            return Err(CentralError::Forbidden(
+                "cross-origin request refused".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if st.sso.is_some() {
+        return Err(CentralError::Forbidden(
+            "missing Origin header on browser mutation".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_browser_mutation(
+    st: &CentralAppState,
+    headers: &HeaderMap,
+    form_csrf: &str,
+) -> Result<String, CentralError> {
+    check_same_origin(st, headers)?;
+    match &st.sso {
+        Some(sso) => {
+            let session = sso.verify_session(headers, &st.vault).ok_or_else(|| {
+                CentralError::Unauthorized("sign in first to perform this action".into())
+            })?;
+            if session.csrf != form_csrf {
+                return Err(CentralError::Forbidden("invalid CSRF token".into()));
+            }
+            Ok(session.email)
+        }
+        None => {
+            if form_csrf != DEV_LOCAL_CSRF {
+                return Err(CentralError::Forbidden("invalid CSRF token".into()));
+            }
+            let user = headers
+                .get(&st.sso_header)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local")
+                .to_string();
+            Ok(user)
+        }
+    }
+}
+
+fn redirect_notice(msg: &str) -> Response {
+    let encoded = encode_query_component(msg);
+    let mut resp = Redirect::to(&format!("/?notice={encoded}")).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn redirect_error(msg: &str) -> Response {
+    let encoded = encode_query_component(msg);
+    let mut resp = Redirect::to(&format!("/?error={encoded}")).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+#[derive(Deserialize)]
+struct UiAliasForm {
+    csrf: String,
+    alias: String,
+}
+
+#[derive(Deserialize)]
+struct UiCsrfOnlyForm {
+    csrf: String,
+}
+
+#[derive(Deserialize)]
+struct UiLabelForm {
+    csrf: String,
+    alias: String,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Deserialize)]
+struct UiRenameForm {
+    csrf: String,
+    alias: String,
+    new_alias: String,
+}
+
+#[derive(Deserialize)]
+struct UiDeleteForm {
+    csrf: String,
+    alias: String,
+    confirm: String,
+}
+
+#[derive(Deserialize)]
+struct UiResetForm {
+    csrf: String,
+    alias: String,
+    #[serde(default)]
+    reset_id: String,
+}
+
+#[derive(Deserialize)]
+struct UiCreateLoanForm {
+    csrf: String,
+    alias: String,
+    borrower_user: String,
+    #[serde(default = "default_loan_hours")]
+    duration_hours: i64,
+}
+
+#[derive(Deserialize)]
+struct UiIdForm {
+    csrf: String,
+    id: String,
+}
+
+async fn ui_refresh_account(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiAliasForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let Some(account) = st
+        .store
+        .get_account_by_alias(&user, form.alias.trim())
+        .await?
+    else {
+        return Ok(redirect_error(&format!(
+            "Account `{}` not found.",
+            form.alias.trim()
+        )));
+    };
+    let access_env = match st.owner.lease_access_envelope(&account).await {
+        Ok(env) => env,
+        Err(e) => {
+            return Ok(redirect_error(&format!(
+                "Could not lease token for `{}`: {e}",
+                account.alias
+            )));
+        }
+    };
+    let http = reqwest::Client::new();
+    match crate::quota::fetch::fetch_quota_direct(&http, &access_env.token.access_token, None).await
+    {
+        Ok(snap) => {
+            st.store.update_account_quota(&account.id, snap).await?;
+            Ok(redirect_notice(&format!(
+                "Refreshed live quota for `{}`.",
+                account.alias
+            )))
+        }
+        Err(e) => Ok(redirect_error(&format!(
+            "Live quota refresh failed for `{}`: {e}",
+            account.alias
+        ))),
+    }
+}
+
+async fn ui_refresh_all_accounts(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiCsrfOnlyForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let accounts = st.store.list_accounts_for_user(&user).await?;
+    let http = reqwest::Client::new();
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    for account in accounts {
+        match st.owner.lease_access_envelope(&account).await {
+            Ok(env) => {
+                match crate::quota::fetch::fetch_quota_direct(&http, &env.token.access_token, None)
+                    .await
+                {
+                    Ok(snap) => {
+                        if st
+                            .store
+                            .update_account_quota(&account.id, snap)
+                            .await
+                            .is_ok()
+                        {
+                            ok_count += 1;
+                        } else {
+                            err_count += 1;
+                        }
+                    }
+                    Err(_) => err_count += 1,
+                }
+            }
+            Err(_) => err_count += 1,
+        }
+    }
+    if err_count == 0 {
+        Ok(redirect_notice(&format!(
+            "Refreshed live quota for {ok_count} account{}.",
+            if ok_count == 1 { "" } else { "s" }
+        )))
+    } else {
+        Ok(redirect_notice(&format!(
+            "Refreshed {ok_count} account(s); {err_count} failed — check credentials or retry."
+        )))
+    }
+}
+
+async fn ui_label_account(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiLabelForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let alias = form.alias.trim();
+    let label = {
+        let trimmed = form.label.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(64).collect::<String>())
+        }
+    };
+    match st
+        .store
+        .set_account_label(&user, alias, label.clone())
+        .await
+    {
+        Ok(saved) => {
+            let _ = st
+                .store
+                .record_audit(AuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    actor: user,
+                    action: "account.label".to_string(),
+                    target: saved.alias.clone(),
+                    detail: label
+                        .as_deref()
+                        .map(|l| format!("set label to `{l}`"))
+                        .unwrap_or_else(|| "cleared label".to_string()),
+                })
+                .await;
+            Ok(redirect_notice(&format!(
+                "Updated label for `{}`.",
+                saved.alias
+            )))
+        }
+        Err(e) => Ok(redirect_error(&e.to_string())),
+    }
+}
+
+async fn ui_rename_account(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiRenameForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let old = form.alias.trim();
+    let new = form.new_alias.trim();
+    if let Err(e) = validate_alias(new) {
+        return Ok(redirect_error(&format!("Invalid alias `{new}`: {e}")));
+    }
+    match st.store.rename_account(&user, old, new).await {
+        Ok(saved) => {
+            let _ = st
+                .store
+                .record_audit(AuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    actor: user,
+                    action: "account.rename".to_string(),
+                    target: saved.alias.clone(),
+                    detail: format!("renamed `{old}` -> `{}`", saved.alias),
+                })
+                .await;
+            Ok(redirect_notice(&format!(
+                "Renamed account `{old}` to `{}`.",
+                saved.alias
+            )))
+        }
+        Err(e) => Ok(redirect_error(&e.to_string())),
+    }
+}
+
+async fn ui_delete_account(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiDeleteForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let alias = form.alias.trim();
+    if form.confirm.trim() != alias {
+        return Ok(redirect_error(&format!(
+            "Confirmation mismatch: type `{alias}` exactly to remove it."
+        )));
+    }
+    match st.store.delete_account(&user, alias).await {
+        Ok(()) => {
+            let _ = st
+                .store
+                .record_audit(AuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    actor: user,
+                    action: "account.delete".to_string(),
+                    target: alias.to_string(),
+                    detail: "soft-deleted via dashboard and ended active loans/leases".to_string(),
+                })
+                .await;
+            Ok(redirect_notice(&format!("Removed account `{alias}`.")))
+        }
+        Err(e) => Ok(redirect_error(&e.to_string())),
+    }
+}
+
+async fn ui_claim_reset(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiResetForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let alias = form.alias.trim();
+    let Some(account) = st.store.get_account_by_alias(&user, alias).await? else {
+        return Ok(redirect_error(&format!("Account `{alias}` not found.")));
+    };
+    if !account.owner_user.eq_ignore_ascii_case(&user) {
+        return Ok(redirect_error(
+            "Borrowers cannot redeem a lender's banked quota resets.",
+        ));
+    }
+    let requested = (!form.reset_id.trim().is_empty()).then_some(form.reset_id.trim());
+    let chosen_reset = match account.quota.select_soonest_eligible_reset(requested) {
+        Ok(r) => r.clone(),
+        Err(e) => return Ok(redirect_error(&e.to_string())),
+    };
+    let access_env = match st.owner.lease_access_envelope(&account).await {
+        Ok(env) => env,
+        Err(e) => return Ok(redirect_error(&format!("Token lease failed: {e}"))),
+    };
+    let request_id = Uuid::new_v4().to_string();
+    let http = reqwest::Client::new();
+    match crate::quota::fetch::claim_banked_quota_reset(
+        &http,
+        &access_env.token.access_token,
+        &chosen_reset.reset_id,
+        &request_id,
+        account.quota.cloudaicompanion_project.as_deref(),
+        None,
+    )
+    .await
+    {
+        Ok(updated) => {
+            let _ = st.store.update_account_quota(&account.id, updated).await;
+            let _ = st
+                .store
+                .record_audit(AuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    actor: user,
+                    action: "reset.claim".to_string(),
+                    target: account.alias.clone(),
+                    detail: format!(
+                        "reset_id={} request_id={request_id} (dashboard)",
+                        chosen_reset.reset_id
+                    ),
+                })
+                .await;
+            Ok(redirect_notice(&format!(
+                "Claimed banked reset `{}` on `{}`.",
+                chosen_reset
+                    .display_label
+                    .as_deref()
+                    .unwrap_or(&chosen_reset.reset_id),
+                account.alias
+            )))
+        }
+        Err(e) => Ok(redirect_error(&format!("Reset claim failed: {e}"))),
+    }
+}
+
+async fn ui_create_loan(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiCreateLoanForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let alias = form.alias.trim();
+    let borrower = form.borrower_user.trim().to_ascii_lowercase();
+    if borrower.is_empty() || !borrower.contains('@') {
+        return Ok(redirect_error("Enter a valid teammate email address."));
+    }
+    if borrower.eq_ignore_ascii_case(&user) {
+        return Ok(redirect_error("You already own this account."));
+    }
+    let Some(acc) = st.store.get_account_by_alias(&user, alias).await? else {
+        return Ok(redirect_error(&format!("Account `{alias}` not found.")));
+    };
+    if !acc.owner_user.eq_ignore_ascii_case(&user) {
+        return Ok(redirect_error("Cannot sub-lend a borrowed account."));
+    }
+    let now = Utc::now();
+    let hours = form.duration_hours.clamp(1, 720);
+    let loan = LoanRecord {
+        id: Uuid::new_v4().to_string(),
+        account_id: acc.id,
+        alias: acc.alias.clone(),
+        lender_user: user.clone(),
+        borrower_user: borrower.clone(),
+        expires_at: now + Duration::hours(hours),
+        created_at: now,
+        ended_at: None,
+    };
+    match st.store.create_loan(loan).await {
+        Ok(saved) => {
+            let _ = st
+                .store
+                .record_audit(AuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: now,
+                    actor: user,
+                    action: "loan.create".to_string(),
+                    target: format!("{} -> {}", saved.alias, saved.borrower_user),
+                    detail: format!("loan_id={} duration={}h (dashboard)", saved.id, hours),
+                })
+                .await;
+            Ok(redirect_notice(&format!(
+                "Lent `{}` to {} for {}h.",
+                saved.alias, saved.borrower_user, hours
+            )))
+        }
+        Err(e) => Ok(redirect_error(&e.to_string())),
+    }
+}
+
+async fn ui_end_loan(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiIdForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    match st.store.end_loan(&user, form.id.trim()).await {
+        Ok(()) => {
+            let _ = st
+                .store
+                .record_audit(AuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    actor: user,
+                    action: "loan.end".to_string(),
+                    target: form.id.trim().to_string(),
+                    detail: "ended via dashboard".to_string(),
+                })
+                .await;
+            Ok(redirect_notice("Ended teammate loan."))
+        }
+        Err(e) => Ok(redirect_error(&e.to_string())),
+    }
+}
+
+async fn ui_release_lease(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiIdForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let lease_id = form.id.trim();
+    let accounts = st.store.list_accounts_for_user(&user).await?;
+    let active = st.store.list_active_leases().await?;
+    let owned_or_held = active.iter().find(|l| {
+        l.id == lease_id
+            && (l.holder_user.eq_ignore_ascii_case(&user)
+                || accounts.iter().any(|a| a.id == l.account_id))
+    });
+    if owned_or_held.is_none() {
+        return Ok(redirect_error(
+            "Lease not found or not authorized to release.",
+        ));
+    }
+    match st.store.release_soft_lease(lease_id).await {
+        Ok(()) => {
+            let _ = st
+                .store
+                .record_audit(AuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    actor: user,
+                    action: "lease.release".to_string(),
+                    target: lease_id.to_string(),
+                    detail: "released via dashboard".to_string(),
+                })
+                .await;
+            Ok(redirect_notice("Released swarm soft lease."))
+        }
+        Err(e) => Ok(redirect_error(&e.to_string())),
+    }
+}
+
+async fn ui_revoke_machine(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiIdForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let id = form.id.trim();
+    match st.store.revoke_machine(&user, id).await {
+        Ok(()) => {
+            let _ = st
+                .store
+                .record_audit(AuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    actor: user,
+                    action: "machine.revoke".to_string(),
+                    target: id.to_string(),
+                    detail: "revoked via dashboard".to_string(),
+                })
+                .await;
+            Ok(redirect_notice(
+                "Revoked machine. Existing short-lived access tokens remain valid until expiry.",
+            ))
+        }
+        Err(e) => Ok(redirect_error(&e.to_string())),
+    }
 }
 
 #[derive(Deserialize)]
@@ -249,12 +939,25 @@ async fn auth_callback_handler(
     Ok(resp)
 }
 
-async fn auth_logout_handler(State(st): State<Arc<CentralAppState>>) -> Response {
+async fn auth_logout_handler(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    form: Result<Form<UiCsrfOnlyForm>, axum::extract::rejection::FormRejection>,
+) -> Result<Response, CentralError> {
+    if let Some(sso) = &st.sso
+        && let Some(session) = sso.verify_session(&headers, &st.vault)
+    {
+        check_same_origin(&st, &headers)?;
+        let provided = form.as_ref().ok().map(|f| f.csrf.as_str()).unwrap_or("");
+        if session.csrf != provided {
+            return Err(CentralError::Forbidden("invalid CSRF token".into()));
+        }
+    }
     let mut resp = Redirect::to("/").into_response();
     if let Ok(val) = HeaderValue::from_str(&clear_cookie(SESSION_COOKIE_NAME, &st.public_url)) {
         resp.headers_mut().append(header::SET_COOKIE, val);
     }
-    resp
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -268,6 +971,7 @@ async fn browser_enroll_approve(
     headers: HeaderMap,
     Form(form): Form<BrowserEnrollApproveForm>,
 ) -> Result<Response, CentralError> {
+    check_same_origin(&st, &headers)?;
     let sso = st
         .sso
         .as_ref()
