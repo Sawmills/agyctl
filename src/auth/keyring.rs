@@ -32,16 +32,18 @@ pub trait KeyringBackend: Send + Sync {
 pub struct SystemKeyring {
     file_fallback_path: PathBuf,
     prefer_file_fallback: bool,
+    file_only: bool,
 }
 
 impl SystemKeyring {
     /// Create a system keyring adapter anchored at `gemini_dir` (for SSH/headless file fallback).
     pub fn new(gemini_dir: &Path) -> Self {
-        let prefer_file_fallback = std::env::var_os("SSH_CONNECTION").is_some()
-            || std::env::var_os("AGYCTL_USE_FILE_KEYRING").is_some();
+        let file_only = std::env::var_os("AGYCTL_USE_FILE_KEYRING").is_some();
+        let prefer_file_fallback = file_only || std::env::var_os("SSH_CONNECTION").is_some();
         Self {
             file_fallback_path: gemini_dir.join("antigravity-cli").join("oauth_token.json"),
             prefer_file_fallback,
+            file_only,
         }
     }
 
@@ -50,6 +52,7 @@ impl SystemKeyring {
         Self {
             file_fallback_path: token_file,
             prefer_file_fallback: true,
+            file_only: true,
         }
     }
 
@@ -65,7 +68,9 @@ impl SystemKeyring {
         &self,
         envelope: &AntigravityKeyringEnvelope,
     ) -> Result<(), KeyringError> {
-        let encoded = serde_json::to_vec_pretty(envelope)
+        let mut normalized = envelope.clone();
+        normalized.auth_method = envelope.parsed_auth_method().as_envelope_str().to_string();
+        let encoded = serde_json::to_vec_pretty(&normalized)
             .map_err(|e| KeyringError::MalformedEnvelope(e.to_string()))?;
         atomic_write_private(&self.file_fallback_path, &encoded)?;
         Ok(())
@@ -254,6 +259,9 @@ impl SystemKeyring {
 
 impl KeyringBackend for SystemKeyring {
     fn read_active(&self) -> Result<AntigravityKeyringEnvelope, KeyringError> {
+        if self.file_only {
+            return self.read_file_fallback();
+        }
         if self.prefer_file_fallback {
             if let Ok(env) = self.read_file_fallback() {
                 return Ok(env);
@@ -270,6 +278,9 @@ impl KeyringBackend for SystemKeyring {
     }
 
     fn write_active(&self, envelope: &AntigravityKeyringEnvelope) -> Result<(), KeyringError> {
+        if self.file_only {
+            return self.write_file_fallback(envelope);
+        }
         if self.prefer_file_fallback {
             self.write_file_fallback(envelope)?;
             // Best-effort mirror to OS keyring if available so local GUI surfaces stay in sync.
@@ -291,6 +302,9 @@ impl KeyringBackend for SystemKeyring {
 
     fn delete_active(&self) -> Result<(), KeyringError> {
         let _ = self.delete_file_fallback();
+        if self.file_only {
+            return Ok(());
+        }
         match self.delete_os_keyring() {
             Ok(()) | Err(KeyringError::NotFound) | Err(KeyringError::Unavailable(_)) => Ok(()),
             Err(e) => Err(e),

@@ -92,6 +92,12 @@ impl RefreshOwner {
             }
         }
 
+        // Normalize legacy `auth_method` strings ("personal"/"oauth-personal") to `"consumer"` / `"enterprise"`
+        // so `agy` CLI v1.5+ accepts leased envelopes cleanly without prompting for interactive OAuth.
+        envelope.auth_method = crate::auth::AuthMethod::from_envelope_str(&envelope.auth_method)
+            .as_envelope_str()
+            .to_string();
+
         // CRITICAL INVARIANT: Refresh tokens NEVER leave the account server.
         Ok(envelope.access_only())
     }

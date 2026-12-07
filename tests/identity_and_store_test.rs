@@ -30,7 +30,7 @@ fn make_envelope(
             expiry: Some(Utc::now() + Duration::minutes(exp_mins)),
             expires_in: Some(3599),
         },
-        auth_method: "personal".to_string(),
+        auth_method: "consumer".to_string(),
         id_token_email: email.to_string(),
         writer_id: "test-writer".to_string(),
     }
@@ -44,6 +44,14 @@ fn keyring_envelope_roundtrip_and_access_only_strips_refresh() {
 
     let decoded = AntigravityKeyringEnvelope::decode_keyring_raw(&raw).expect("decode");
     assert_eq!(decoded, env);
+
+    // Legacy "personal" / "oauth-personal" strings normalize to "consumer" on encode.
+    let mut legacy = env.clone();
+    legacy.auth_method = "oauth-personal".to_string();
+    let legacy_raw = legacy.encode_keyring_raw().expect("encode legacy");
+    let legacy_decoded =
+        AntigravityKeyringEnvelope::decode_keyring_raw(&legacy_raw).expect("decode legacy");
+    assert_eq!(legacy_decoded.auth_method, "consumer");
 
     let access_only = decoded.access_only();
     assert_eq!(access_only.token.access_token, "ya29.access");

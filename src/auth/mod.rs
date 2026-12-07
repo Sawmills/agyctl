@@ -43,8 +43,8 @@ impl AuthMethod {
     /// Parse the `auth_method` string found in Antigravity's keyring JSON envelope.
     pub fn from_envelope_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "personal" | "oauth-personal" | "" => Self::Personal,
-            "business" | "oauth-business" | "enterprise" => Self::Business,
+            "consumer" | "personal" | "oauth-personal" | "" => Self::Personal,
+            "enterprise" | "business" | "oauth-business" => Self::Business,
             "payg" | "gcp-payg" | "pay-as-you-go" => Self::GcpPayg,
             "adc" | "agent-platform" => Self::Adc,
             "gemini" | "gemini-api-key" | "api-key" => Self::GeminiApiKey,
@@ -52,12 +52,12 @@ impl AuthMethod {
         }
     }
 
-    /// Wire string written back into Antigravity's keyring JSON envelope.
+    /// Wire string written back into Antigravity's keyring JSON envelope (`agy` CLI expects `"consumer"` / `"enterprise"`).
     pub fn as_envelope_str(&self) -> &'static str {
         match self {
-            Self::Personal => "personal",
-            Self::Business => "business",
-            Self::GcpPayg => "business",
+            Self::Personal => "consumer",
+            Self::Business => "enterprise",
+            Self::GcpPayg => "enterprise",
             Self::Adc => "adc",
             Self::GeminiApiKey => "gemini",
         }
@@ -195,9 +195,12 @@ impl AntigravityKeyringEnvelope {
             .map_err(|e| KeyringError::MalformedEnvelope(format!("invalid JSON envelope: {e}")))
     }
 
-    /// Encode in `zalando/go-keyring`'s canonical `go-keyring-base64:` format.
+    /// Encode in `zalando/go-keyring`'s canonical `go-keyring-base64:` format,
+    /// normalizing `auth_method` to `agy` CLI's expected `"consumer"` / `"enterprise"` strings.
     pub fn encode_keyring_raw(&self) -> Result<String, KeyringError> {
-        let json_bytes = serde_json::to_vec(self)
+        let mut normalized = self.clone();
+        normalized.auth_method = self.parsed_auth_method().as_envelope_str().to_string();
+        let json_bytes = serde_json::to_vec(&normalized)
             .map_err(|e| KeyringError::MalformedEnvelope(format!("serialize failed: {e}")))?;
         Ok(format!(
             "{GO_KEYRING_BASE64_PREFIX}{}",

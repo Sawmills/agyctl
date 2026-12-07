@@ -9,8 +9,11 @@ use anyhow::{Context, Result, bail};
 
 use crate::agy_args::{ParsedAgyArgs, apply_overage_guard, build_recovery_args};
 use crate::alias_suggest::format_unknown_alias;
+use crate::auth::keyring::{KeyringBackend, SystemKeyring};
+use crate::auth::{AntigravityKeyringEnvelope, AuthMethod};
 use crate::commands::{load_all_candidates, read_default_agy_model};
 use crate::config::{AGY_CA_CERT_ENV, AppPaths, PINNED_ALIAS_ENV};
+use crate::error::KeyringError;
 use crate::quota::{SelectionPolicy, select_best_account};
 use crate::relay::{StaticTokenSupplier, TokenSupplier, start_relay};
 use crate::store::{ActiveSource, ProfileStore};
@@ -158,6 +161,7 @@ pub async fn resolve_lane_supplier(
         ActiveSource::Local => {
             let store = ProfileStore::new(paths.clone());
             let prof = store.get(&alias)?;
+            seed_empty_keyring_if_missing(paths, &prof.envelope.access_only());
             Arc::new(StaticTokenSupplier::new(
                 prof.alias,
                 prof.envelope.token.access_token,
@@ -169,6 +173,7 @@ pub async fn resolve_lane_supplier(
                 .context("server connection disappeared")?;
             let client = crate::central::client::CentralClient::from_connection(&conn);
             let initial = client.lease_token(&alias).await?;
+            seed_empty_keyring_if_missing(paths, &initial);
             Arc::new(crate::central::client::ServerTokenSupplier::new(
                 alias.clone(),
                 conn,
@@ -182,6 +187,24 @@ pub async fn resolve_lane_supplier(
     };
 
     Ok((alias, source, supplier))
+}
+
+/// On a fresh machine where `agy` has never been signed in locally (empty keyring), seed a
+/// short-lived access-only envelope (never a refresh token) so `agy` passes its startup auth check
+/// and sends requests through the loopback relay without popping an interactive Google OAuth tab.
+/// Never overwrites an existing keyring credential.
+fn seed_empty_keyring_if_missing(paths: &AppPaths, access_env: &AntigravityKeyringEnvelope) {
+    let keyring = SystemKeyring::new(&paths.gemini_dir);
+    if matches!(keyring.read_active(), Err(KeyringError::NotFound)) {
+        let mut seed = access_env.access_only();
+        seed.auth_method = AuthMethod::from_envelope_str(&seed.auth_method)
+            .as_envelope_str()
+            .to_string();
+        if seed.token.expiry.is_none() {
+            seed.token.expiry = Some(chrono::Utc::now() + chrono::Duration::minutes(45));
+        }
+        let _ = keyring.write_active(&seed);
+    }
 }
 
 fn find_most_recent_conversation_id(paths: &AppPaths) -> Option<String> {

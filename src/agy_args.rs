@@ -97,9 +97,38 @@ pub fn infer_quota_demand(model_lower: &str) -> QuotaDemand {
     }
 }
 
+/// Subcommands and informational flags of `agy` that do not accept the root `--settings` flag.
+fn is_non_session_agy_invocation(args: &[String]) -> bool {
+    let Some(first) = args.first().map(String::as_str) else {
+        return false;
+    };
+    matches!(
+        first,
+        "usage"
+            | "models"
+            | "agent"
+            | "agents"
+            | "changelog"
+            | "conversations"
+            | "help"
+            | "install"
+            | "mcp"
+            | "mic-serve"
+            | "plugin"
+            | "plugins"
+            | "remote-control"
+            | "update"
+            | "acp"
+            | "-h"
+            | "--help"
+            | "--version"
+            | "-v"
+    )
+}
+
 /// Merge `{"useG1Credits": false}` into forwarded `agy` args unless overage is allowed.
 pub fn apply_overage_guard(args: &[String], allow_overage: bool) -> Vec<String> {
-    if allow_overage {
+    if allow_overage || is_non_session_agy_invocation(args) {
         return args.to_vec();
     }
     let mut out = Vec::with_capacity(args.len() + 2);
@@ -128,8 +157,9 @@ pub fn apply_overage_guard(args: &[String], allow_overage: bool) -> Vec<String> 
         i += 1;
     }
     if !merged {
-        out.push("--settings".to_string());
-        out.push(r#"{"useG1Credits":false}"#.to_string());
+        // Prepend before any positional prompt args so Go's flag parser accepts `--settings`.
+        out.insert(0, r#"{"useG1Credits":false}"#.to_string());
+        out.insert(0, "--settings".to_string());
     }
     out
 }
