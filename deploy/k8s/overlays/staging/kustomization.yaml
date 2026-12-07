@@ -10,4 +10,4 @@ resources:
 images:
   - name: agyctl-central
     newName: 767398060436.dkr.ecr.us-east-1.amazonaws.com/agyctl-central
-    newTag: main
+    digest: sha256:5a717301ed57b671df5b076eb242694f85b299315f000f2626612a2795c8f4ab
