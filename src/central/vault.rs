@@ -86,14 +86,17 @@ impl VaultCipher {
         Ok(format!("v1:{}", BASE64_STD.encode(combined)))
     }
 
-    /// Decrypt an encrypted envelope string.
+    /// Decrypt an encrypted envelope string (`v1:<b64>` or legacy unprefixed URL-safe sealed JSON).
     pub fn decrypt_envelope(
         &self,
         encoded: &str,
     ) -> Result<AntigravityKeyringEnvelope, CentralError> {
-        let b64 = encoded
-            .strip_prefix("v1:")
-            .ok_or_else(|| CentralError::Vault("unsupported ciphertext version".to_string()))?;
+        let Some(b64) = encoded.strip_prefix("v1:") else {
+            // Backward-compatible fallback for accounts saved before `v1:` prefixing on web OAuth.
+            return self
+                .unseal_json::<AntigravityKeyringEnvelope>(encoded)
+                .map_err(|_| CentralError::Vault("unsupported ciphertext version".to_string()));
+        };
         let combined = BASE64_STD
             .decode(b64)
             .map_err(|e| CentralError::Vault(format!("invalid ciphertext base64: {e}")))?;

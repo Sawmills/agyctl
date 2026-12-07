@@ -769,7 +769,7 @@ async fn ui_complete_account_login(
         id_token_email: email.clone().unwrap_or_default(),
         writer_id: "agyctl-central-web".to_string(),
     };
-    let sealed_envelope = st.vault.seal_json(&envelope)?;
+    let sealed_envelope = st.vault.encrypt_envelope(&envelope)?;
 
     // Immediately fetch live dual-pool quota & plan tier (best-effort so account still saves).
     let live_quota = crate::quota::fetch::fetch_quota_direct(&http, &token.access_token, None)
@@ -1807,13 +1807,13 @@ async fn claim_account_reset(
 
     let chosen_reset = account
         .quota
-        .select_soonest_eligible_reset(req.reset_id.as_deref())
+        .select_claimable_reset(req.reset_id.as_deref())
         .map_err(|e| CentralError::Conflict(e.to_string()))?
         .clone();
 
     let access_env = st.owner.lease_access_envelope(&account).await?;
     let http = reqwest::Client::new();
-    let updated = crate::quota::fetch::claim_banked_quota_reset(
+    let mut updated = crate::quota::fetch::claim_banked_quota_reset(
         &http,
         &access_env.token.access_token,
         &chosen_reset.reset_id,
@@ -1823,6 +1823,22 @@ async fn claim_account_reset(
     )
     .await
     .map_err(|e| CentralError::Storage(e.to_string()))?;
+
+    if let Ok(fresh) =
+        crate::quota::fetch::fetch_quota_direct(&http, &access_env.token.access_token, None).await
+    {
+        updated = fresh;
+    } else {
+        if updated.plan_tier == PlanTier::Unknown {
+            updated.plan_tier = account.plan_tier.clone();
+        }
+        if updated.cloudaicompanion_project.is_none() {
+            updated.cloudaicompanion_project = account.quota.cloudaicompanion_project.clone();
+        }
+        if updated.remaining_credits.is_none() {
+            updated.remaining_credits = account.quota.remaining_credits;
+        }
+    }
 
     let _ = st
         .store

@@ -535,6 +535,8 @@ async fn central_server_browser_add_and_renew_account_oauth_flow() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
+    let vault_for_test = vault.clone();
+    let owner_for_test = owner.clone();
     let state = Arc::new(CentralAppState {
         store: store.clone(),
         vault,
@@ -636,6 +638,21 @@ async fn central_server_browser_add_and_renew_account_oauth_flow() {
         accounts[0].identity.email.as_deref(),
         Some("amir-ultra@gmail.com")
     );
+    assert!(
+        accounts[0].encrypted_envelope.starts_with("v1:"),
+        "browser-added accounts must store v1: vault ciphertexts"
+    );
+    // Leasing an access-only token (used by `agyctl agy`) must decrypt cleanly and strip refresh_token.
+    let leased = owner_for_test
+        .lease_access_envelope(&accounts[0])
+        .await
+        .expect("lease_access_envelope");
+    assert_eq!(leased.token.access_token, "ya29.mock-access");
+    assert!(leased.token.refresh_token.is_empty());
+    // Backward-compatibility check: legacy unprefixed `seal_json` ciphertexts also decrypt.
+    let legacy_ct = vault_for_test.seal_json(&leased).unwrap();
+    let legacy_dec = vault_for_test.decrypt_envelope(&legacy_ct).unwrap();
+    assert_eq!(legacy_dec.token.access_token, "ya29.mock-access");
 
     // 5. Renew rejects signing into a DIFFERENT Google account (identity mismatch).
     let renew_start = http

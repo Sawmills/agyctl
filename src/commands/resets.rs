@@ -194,19 +194,15 @@ async fn render_usage_once(
         "AI Credits: {}  ·  Banked Resets: {}/{} (total/claimable)",
         credits,
         snap.total_banked_resets(),
-        snap.eligible_banked_resets()
+        snap.claimable_banked_resets()
     );
 
     if !snap.banked_resets.is_empty() {
         for r in &snap.banked_resets {
-            let status = if r.is_eligible_for(&snap) {
+            let status = if r.is_claimable_now() {
                 ansi::green("claimable")
             } else {
-                ansi::dim(
-                    r.ineligible_reason
-                        .as_deref()
-                        .unwrap_or("waiting for exhausted window"),
-                )
+                ansi::dim(&r.ineligible_reason_label())
             };
             let exp = format_reset_countdown(r.expire_time, now);
             println!(
@@ -287,6 +283,7 @@ pub async fn run_resets(
                     "alias": c.alias,
                     "source": c.source,
                     "total_resets": c.snapshot.total_banked_resets(),
+                    "claimable_resets": c.snapshot.claimable_banked_resets(),
                     "eligible_resets": c.snapshot.eligible_banked_resets(),
                     "banked_resets": c.snapshot.banked_resets,
                 })
@@ -310,12 +307,10 @@ pub async fn run_resets(
     let mut row_count = 0usize;
     for c in &candidates {
         for r in &c.snapshot.banked_resets {
-            let status = if r.is_eligible_for(&c.snapshot) {
-                "claimable"
+            let status = if r.is_claimable_now() {
+                "claimable".to_string()
             } else {
-                r.ineligible_reason
-                    .as_deref()
-                    .unwrap_or("window not exhausted")
+                r.ineligible_reason_label()
             };
             table.add_row(vec![
                 Cell::new(&c.alias),
@@ -366,7 +361,7 @@ pub async fn run_reset(
 
     let reset = found
         .snapshot
-        .select_soonest_eligible_reset(reset_id)
+        .select_claimable_reset(reset_id)
         .map_err(anyhow::Error::from)?;
 
     confirm_reset(&found.alias, reset, yes)?;
