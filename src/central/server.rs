@@ -804,7 +804,19 @@ async fn ui_complete_account_login(
         created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
         updated_at: now,
     };
-    let saved = st.store.upsert_account(record).await?;
+    let saved = match st.store.upsert_account(record).await {
+        Ok(s) => s,
+        Err(e) => {
+            return Ok(html_page(render_oauth_code_page(
+                signed_in,
+                &pending.alias,
+                pending.renew,
+                &authorize_url,
+                &form.csrf,
+                Some(&format!("Failed to save account: {e}")),
+            )));
+        }
+    };
     let action = if pending.renew {
         "account.renew"
     } else {

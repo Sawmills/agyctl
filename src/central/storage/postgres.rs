@@ -7,6 +7,7 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tokio_postgres::Client;
+use tokio_postgres::types::Json;
 
 use crate::central::storage::{
     AuditEvent, BoxFuture, CentralStore, EnrollmentChallenge, LoanRecord, MachineRecord,
@@ -399,41 +400,42 @@ impl CentralStore for PostgresStore {
         record: ServerAccountRecord,
     ) -> BoxFuture<'_, Result<ServerAccountRecord, CentralError>> {
         Box::pin(async move {
-            let id_json = serde_json::to_string(&record.identity)
-                .map_err(|e| CentralError::Storage(e.to_string()))?;
             let tier_json = serde_json::to_string(&record.plan_tier)
                 .map_err(|e| CentralError::Storage(e.to_string()))?;
-            let quota_json = serde_json::to_string(&record.quota)
-                .map_err(|e| CentralError::Storage(e.to_string()))?;
+            let identity_json = Json(&record.identity);
+            let quota_json = Json(&record.quota);
             let c = self.client.lock().await;
-            c.execute(
-                "INSERT INTO agyctl_accounts
-                 (id, owner_user, alias, label, identity_json, plan_tier, encrypted_envelope, quota_json, created_at, updated_at, deleted_at)
-                 VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8::jsonb, $9, $10, NULL)
-                 ON CONFLICT (owner_user, alias) DO UPDATE SET
-                   label = EXCLUDED.label,
-                   identity_json = EXCLUDED.identity_json,
-                   plan_tier = EXCLUDED.plan_tier,
-                   encrypted_envelope = EXCLUDED.encrypted_envelope,
-                   quota_json = EXCLUDED.quota_json,
-                   updated_at = EXCLUDED.updated_at,
-                   deleted_at = NULL",
-                &[
-                    &record.id,
-                    &record.owner_user,
-                    &record.alias,
-                    &record.label,
-                    &id_json,
-                    &tier_json,
-                    &record.encrypted_envelope,
-                    &quota_json,
-                    &record.created_at,
-                    &record.updated_at,
-                ],
-            )
-            .await
-            .map_err(map_pg_err)?;
-            Ok(record)
+            let row = c
+                .query_one(
+                    "INSERT INTO agyctl_accounts
+                     (id, owner_user, alias, label, identity_json, plan_tier, encrypted_envelope, quota_json, created_at, updated_at, deleted_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL)
+                     ON CONFLICT (owner_user, alias) DO UPDATE SET
+                       label = EXCLUDED.label,
+                       identity_json = EXCLUDED.identity_json,
+                       plan_tier = EXCLUDED.plan_tier,
+                       encrypted_envelope = EXCLUDED.encrypted_envelope,
+                       quota_json = EXCLUDED.quota_json,
+                       updated_at = EXCLUDED.updated_at,
+                       deleted_at = NULL
+                     RETURNING id, owner_user, alias, label, identity_json::text, plan_tier,
+                               encrypted_envelope, quota_json::text, created_at, updated_at",
+                    &[
+                        &record.id,
+                        &record.owner_user,
+                        &record.alias,
+                        &record.label,
+                        &identity_json,
+                        &tier_json,
+                        &record.encrypted_envelope,
+                        &quota_json,
+                        &record.created_at,
+                        &record.updated_at,
+                    ],
+                )
+                .await
+                .map_err(map_pg_err)?;
+            row_to_account(&row)
         })
     }
 
@@ -632,11 +634,10 @@ impl CentralStore for PostgresStore {
     ) -> BoxFuture<'_, Result<(), CentralError>> {
         let id = account_id.to_string();
         Box::pin(async move {
-            let quota_json =
-                serde_json::to_string(&quota).map_err(|e| CentralError::Storage(e.to_string()))?;
+            let quota_json = Json(&quota);
             let c = self.client.lock().await;
             c.execute(
-                "UPDATE agyctl_accounts SET quota_json = $1::jsonb, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL",
+                "UPDATE agyctl_accounts SET quota_json = $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL",
                 &[&quota_json, &id],
             )
             .await
