@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  namespace: agyctl
+  name: agyctl-sso
+data:
+  sso.json: |
+    {
+      "issuer": "https://accounts.google.com",
+      "client_id": "950651542168-9eaiuu6krdv74oua16nv9bvdg2lmq3f1.apps.googleusercontent.com",
+      "client_secret_file": "/keys/oidc-client-secret",
+      "allowed_domains": ["sawmills.ai"],
+      "allowed_hosted_domains": ["sawmills.ai"]
+    }

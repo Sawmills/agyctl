@@ -1,0 +1,5 @@
+target/
+demo-video/
+docs/
+.git/
+tests/

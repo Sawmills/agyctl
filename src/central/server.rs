@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::extract::{Form, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
@@ -13,8 +13,12 @@ use uuid::Uuid;
 
 use crate::auth::AntigravityKeyringEnvelope;
 use crate::auth::identity::{AccountIdentity, verify_replacement};
-use crate::central::dashboard::render_dashboard_html;
+use crate::central::dashboard::{DashboardContext, render_dashboard_html};
 use crate::central::owner::RefreshOwner;
+use crate::central::sso::{
+    OIDC_COOKIE_NAME, SESSION_COOKIE_NAME, SsoManager, clear_cookie, encode_query_component,
+    sanitize_next,
+};
 use crate::central::storage::{
     AuditEvent, CentralStore, EnrollmentChallenge, LoanRecord, MachineRecord, ServerAccountRecord,
     SoftLeaseRecord,
@@ -31,8 +35,10 @@ pub struct CentralAppState {
     pub vault: VaultCipher,
     pub owner: Arc<RefreshOwner>,
     pub public_url: String,
-    /// Optional admin approval secret (or OIDC session header `X-Agyctl-Sso-User` from ingress).
+    /// Optional trusted header used only when OIDC SSO is disabled (local dev/tests).
     pub sso_header: String,
+    /// Optional Google Workspace OIDC SSO manager (`--sso-config`).
+    pub sso: Option<Arc<SsoManager>>,
 }
 
 impl IntoResponse for CentralError {
@@ -59,6 +65,11 @@ pub fn build_router(state: Arc<CentralAppState>) -> Router {
         .route("/", get(dashboard_handler))
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
+        // Google Workspace OIDC SSO & browser enrollment approval
+        .route("/auth/login", get(auth_login_handler))
+        .route("/auth/callback", get(auth_callback_handler))
+        .route("/auth/logout", post(auth_logout_handler))
+        .route("/enroll/approve", post(browser_enroll_approve))
         // Machine enrollment & devices
         .route("/v1/enroll/start", post(enroll_start))
         .route("/v1/enroll/poll/{code}", get(enroll_poll))
@@ -111,15 +122,191 @@ async fn ready_handler(State(st): State<Arc<CentralAppState>>) -> impl IntoRespo
     }
 }
 
-async fn dashboard_handler(State(st): State<Arc<CentralAppState>>) -> impl IntoResponse {
-    let accounts = st.store.list_all_accounts().await.unwrap_or_default();
+#[derive(Deserialize)]
+struct DashboardQuery {
+    enroll: Option<String>,
+    approved: Option<String>,
+}
+
+async fn dashboard_handler(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Query(query): Query<DashboardQuery>,
+) -> Response {
+    let session = match &st.sso {
+        Some(sso) => match sso.verify_session(&headers, &st.vault) {
+            Some(sess) => Some(sess),
+            None => {
+                let next_uri = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+                let encoded = encode_query_component(next_uri);
+                return Redirect::to(&format!("/auth/login?next={encoded}")).into_response();
+            }
+        },
+        None => None,
+    };
+
+    let accounts = match &session {
+        Some(sess) => st
+            .store
+            .list_accounts_for_user(&sess.email)
+            .await
+            .unwrap_or_default(),
+        None => st.store.list_all_accounts().await.unwrap_or_default(),
+    };
+    let loans = match &session {
+        Some(sess) => st
+            .store
+            .list_loans_for_user(&sess.email)
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let leases = st.store.list_active_leases().await.unwrap_or_default();
+    let notice = query.approved.as_deref().map(|code| {
+        format!("Approved machine enrollment for code {code}. You may return to your terminal.")
+    });
+
     Html(render_dashboard_html(
         &accounts,
         &leases,
-        &[],
+        &loans,
         st.store.store_mode(),
+        &DashboardContext {
+            signed_in_user: session.as_ref().map(|s| s.email.as_str()),
+            csrf_token: session.as_ref().map(|s| s.csrf.as_str()),
+            enroll_code: query.enroll.as_deref(),
+            notice: notice.as_deref(),
+        },
     ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LoginQuery {
+    next: Option<String>,
+}
+
+async fn auth_login_handler(
+    State(st): State<Arc<CentralAppState>>,
+    Query(query): Query<LoginQuery>,
+) -> Result<Response, CentralError> {
+    let sso = st
+        .sso
+        .as_ref()
+        .ok_or_else(|| CentralError::NotFound("SSO is not configured on this server".into()))?;
+    let (auth_url, cookie) = sso
+        .start_login(query.next.as_deref(), &st.vault, &st.public_url)
+        .await?;
+    let mut resp = Redirect::to(&auth_url).into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn auth_callback_handler(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Query(query): Query<CallbackQuery>,
+) -> Result<Response, CentralError> {
+    if let Some(err) = query.error {
+        return Err(CentralError::Unauthorized(format!(
+            "OIDC sign-in rejected: {err}"
+        )));
+    }
+    let sso = st
+        .sso
+        .as_ref()
+        .ok_or_else(|| CentralError::NotFound("SSO is not configured on this server".into()))?;
+    let code = query
+        .code
+        .as_deref()
+        .ok_or_else(|| CentralError::Unauthorized("missing OIDC code".into()))?;
+    let state = query
+        .state
+        .as_deref()
+        .ok_or_else(|| CentralError::Unauthorized("missing OIDC state".into()))?;
+
+    let (_session, session_cookie, next_path) = sso
+        .finish_callback(code, state, &headers, &st.vault, &st.public_url)
+        .await?;
+
+    let mut resp = Redirect::to(&sanitize_next(Some(&next_path))).into_response();
+    if let Ok(val) = HeaderValue::from_str(&session_cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    if let Ok(clear_val) = HeaderValue::from_str(&clear_cookie(OIDC_COOKIE_NAME, &st.public_url)) {
+        resp.headers_mut().append(header::SET_COOKIE, clear_val);
+    }
+    Ok(resp)
+}
+
+async fn auth_logout_handler(State(st): State<Arc<CentralAppState>>) -> Response {
+    let mut resp = Redirect::to("/").into_response();
+    if let Ok(val) = HeaderValue::from_str(&clear_cookie(SESSION_COOKIE_NAME, &st.public_url)) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct BrowserEnrollApproveForm {
+    user_code: String,
+    csrf: String,
+}
+
+async fn browser_enroll_approve(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<BrowserEnrollApproveForm>,
+) -> Result<Response, CentralError> {
+    let sso = st
+        .sso
+        .as_ref()
+        .ok_or_else(|| CentralError::Unauthorized("SSO session required".into()))?;
+    let session = sso
+        .verify_session(&headers, &st.vault)
+        .ok_or_else(|| CentralError::Unauthorized("sign in first to approve enrollment".into()))?;
+    if session.csrf != form.csrf {
+        return Err(CentralError::Forbidden("invalid CSRF token".into()));
+    }
+
+    let raw_token = generate_secret_token("agydev");
+    let now = Utc::now();
+    let machine = MachineRecord {
+        id: Uuid::new_v4().to_string(),
+        owner_user: session.email.clone(),
+        name: format!("machine-{}", form.user_code.trim()),
+        token_hash: hash_machine_token(&raw_token),
+        created_at: now,
+        last_seen_at: now,
+        revoked: false,
+    };
+    let approved = st
+        .store
+        .approve_enrollment(form.user_code.trim(), &session.email, machine, &raw_token)
+        .await?;
+    let _ = st
+        .store
+        .record_audit(AuditEvent {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now,
+            actor: session.email,
+            action: "enroll_approve".to_string(),
+            target: approved.id,
+            detail: format!("approved via Google SSO ({})", form.user_code.trim()),
+        })
+        .await;
+    let encoded_code = encode_query_component(form.user_code.trim());
+    Ok(Redirect::to(&format!("/?approved={encoded_code}")).into_response())
 }
 
 async fn authenticate(
@@ -231,12 +418,22 @@ async fn enroll_approve(
     headers: HeaderMap,
     Json(req): Json<EnrollApproveRequest>,
 ) -> Result<Json<MachineRecord>, CentralError> {
-    let owner = headers
-        .get(&st.sso_header)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or(req.owner_user)
-        .ok_or_else(|| CentralError::Unauthorized("missing SSO user identity".to_string()))?;
+    let owner = if let Some(sso) = &st.sso {
+        sso.verify_session(&headers, &st.vault)
+            .map(|s| s.email)
+            .ok_or_else(|| {
+                CentralError::Unauthorized(
+                    "valid SSO session required to approve enrollment".into(),
+                )
+            })?
+    } else {
+        headers
+            .get(&st.sso_header)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .or(req.owner_user)
+            .ok_or_else(|| CentralError::Unauthorized("missing SSO user identity".to_string()))?
+    };
     let raw_token = generate_secret_token("agydev");
     let now = Utc::now();
     let machine = MachineRecord {

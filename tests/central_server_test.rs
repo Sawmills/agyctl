@@ -41,6 +41,7 @@ async fn central_server_end_to_end_enrollment_vault_token_lease_loans_and_app_au
         owner,
         public_url: base_url.clone(),
         sso_header: "x-agyctl-sso-user".to_string(),
+        sso: None,
     });
     let router = build_router(state);
     tokio::spawn(async move {
@@ -188,4 +189,94 @@ async fn central_server_end_to_end_enrollment_vault_token_lease_loans_and_app_au
         .unwrap();
     assert!(dash_html.contains("agyctl-central"));
     assert!(dash_html.contains("ultra-1"));
+}
+
+#[tokio::test]
+async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrollment_approval() {
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultCipher::generate_key_file(&tmp.path().join("vault.key")).unwrap();
+    let secret_file = tmp.path().join("oidc-secret");
+    std::fs::write(&secret_file, "test-oidc-secret").unwrap();
+    let sso_cfg_file = tmp.path().join("sso.json");
+    std::fs::write(
+        &sso_cfg_file,
+        serde_json::json!({
+            "issuer": "https://accounts.google.com",
+            "client_id": "test-client-id.apps.googleusercontent.com",
+            "client_secret_file": secret_file,
+            "allowed_domains": ["sawmills.ai"],
+            "allowed_hosted_domains": ["sawmills.ai"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let sso = agyctl::central::sso::SsoManager::from_config_file(&sso_cfg_file, vec![]).unwrap();
+
+    let store = Arc::new(MemoryStore::in_memory());
+    let owner = Arc::new(RefreshOwner::new(store.clone(), vault.clone(), None));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let state = Arc::new(CentralAppState {
+        store,
+        vault: vault.clone(),
+        owner,
+        public_url: base_url.clone(),
+        sso_header: "x-agyctl-sso-user".to_string(),
+        sso: Some(sso),
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Unauthenticated `/` redirects to `/auth/login`.
+    let dash = no_redirect
+        .get(format!("{base_url}/"))
+        .send()
+        .await
+        .unwrap();
+    assert!(dash.status().is_redirection());
+    let loc = dash.headers().get("location").unwrap().to_str().unwrap();
+    assert!(loc.starts_with("/auth/login?next="));
+
+    // Unauthenticated `POST /v1/enroll/approve` is rejected even with forged headers/body!
+    let unauth = CentralClient::unauthenticated(&base_url);
+    let start = unauth.start_enrollment("forged-laptop").await.unwrap();
+    let forged = no_redirect
+        .post(format!("{base_url}/v1/enroll/approve"))
+        .header("x-agyctl-sso-user", "attacker@sawmills.ai")
+        .json(&serde_json::json!({
+            "user_code": start.user_code,
+            "owner_user": "attacker@sawmills.ai"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Valid sealed session cookie authorizes enrollment approval cleanly.
+    let session = agyctl::central::sso::SsoSession {
+        email: "amir@sawmills.ai".to_string(),
+        csrf: "csrf_123".to_string(),
+        exp: (Utc::now() + Duration::hours(1)).timestamp(),
+    };
+    let cookie = format!(
+        "{}={}",
+        agyctl::central::sso::SESSION_COOKIE_NAME,
+        vault.seal_json(&session).unwrap()
+    );
+    let ok = no_redirect
+        .post(format!("{base_url}/v1/enroll/approve"))
+        .header("cookie", cookie)
+        .json(&serde_json::json!({ "user_code": start.user_code }))
+        .send()
+        .await
+        .unwrap();
+    assert!(ok.status().is_success());
 }

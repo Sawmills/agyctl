@@ -1,0 +1,53 @@
+# Schema owner Job: Argo CD runs this PreSync before server replicas roll.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  namespace: agyctl
+  name: agyctl-migrate
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agyctl
+        app.kubernetes.io/component: migration
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          imagePullPolicy: Always
+          image: agyctl-central:staging
+          args: [migrate]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: agyctl-migrator-postgres
+                  key: DATABASE_URL
+            - name: AGYCTL_CENTRAL_DB_CA_FILE
+              value: /etc/agyctl/rds-ca/global-bundle.pem
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 64Mi }
+          volumeMounts:
+            - { name: rds-ca, mountPath: /etc/agyctl/rds-ca, readOnly: true }
+      volumes:
+        - name: rds-ca
+          configMap:
+            name: agyctl-rds-ca-migration

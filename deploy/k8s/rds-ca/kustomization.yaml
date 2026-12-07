@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+configMapGenerator:
+  # AWS RDS global CA bundle.
+  - name: agyctl-rds-ca
+    files:
+      - global-bundle.pem
+  # PreSync copy so the migration Job can mount the CA bundle on the very first Argo CD sync.
+  - name: agyctl-rds-ca-migration
+    files:
+      - global-bundle.pem
+    options:
+      annotations:
+        argocd.argoproj.io/hook: PreSync
+        argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+        argocd.argoproj.io/sync-wave: "-1"
+generatorOptions:
+  disableNameSuffixHash: true

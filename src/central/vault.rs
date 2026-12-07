@@ -111,6 +111,46 @@ impl VaultCipher {
         serde_json::from_slice(&plaintext)
             .map_err(|e| CentralError::Vault(format!("decode decrypted envelope: {e}")))
     }
+
+    /// Seal any JSON-serializable payload with AES-256-GCM using URL-safe base64 (cookie-safe).
+    pub fn seal_json<T: serde::Serialize>(&self, value: &T) -> Result<String, CentralError> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let plaintext = serde_json::to_vec(value)
+            .map_err(|e| CentralError::Vault(format!("serialize payload: {e}")))?;
+        let cipher =
+            Aes256Gcm::new_from_slice(&self.key).map_err(|e| CentralError::Vault(e.to_string()))?;
+        let mut nonce_bytes = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_ref())
+            .map_err(|e| CentralError::Vault(format!("seal failed: {e}")))?;
+        let mut combined = Vec::with_capacity(12 + ciphertext.len());
+        combined.extend_from_slice(&nonce_bytes);
+        combined.extend_from_slice(&ciphertext);
+        Ok(URL_SAFE_NO_PAD.encode(combined))
+    }
+
+    /// Unseal a URL-safe base64 AES-256-GCM payload back to `T`.
+    pub fn unseal_json<T: serde::de::DeserializeOwned>(
+        &self,
+        encoded: &str,
+    ) -> Result<T, CentralError> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let combined = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|e| CentralError::Vault(format!("invalid sealed base64: {e}")))?;
+        if combined.len() <= 12 {
+            return Err(CentralError::Vault("truncated sealed payload".to_string()));
+        }
+        let (nonce_bytes, ct) = combined.split_at(12);
+        let cipher =
+            Aes256Gcm::new_from_slice(&self.key).map_err(|e| CentralError::Vault(e.to_string()))?;
+        let plaintext = cipher
+            .decrypt(Nonce::from_slice(nonce_bytes), ct)
+            .map_err(|_| CentralError::Vault("unseal failed".to_string()))?;
+        serde_json::from_slice(&plaintext)
+            .map_err(|e| CentralError::Vault(format!("decode unsealed JSON: {e}")))
+    }
 }
 
 /// Hash a machine bearer token with SHA-256 for safe database storage.

@@ -5,5 +5,6 @@ pub mod client;
 pub mod dashboard;
 pub mod owner;
 pub mod server;
+pub mod sso;
 pub mod storage;
 pub mod vault;

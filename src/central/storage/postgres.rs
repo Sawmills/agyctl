@@ -87,7 +87,8 @@ pub struct PostgresStore {
 }
 
 impl PostgresStore {
-    /// Connect to PostgreSQL using TLS (`ca_file` optional for AWS RDS CA bundles) and run migrations.
+    /// Connect to PostgreSQL using TLS (`ca_file` optional for AWS RDS CA bundles) WITHOUT running DDL.
+    /// Used by runtime server replicas whose DB role has DML-only privileges.
     pub async fn connect(conn_str: &str, ca_file: Option<&Path>) -> Result<Self, CentralError> {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -120,14 +121,24 @@ impl PostgresStore {
             let _ = connection.await;
         });
 
-        client
-            .batch_execute(SCHEMA_SQL)
-            .await
-            .map_err(|e| CentralError::Storage(format!("schema migration failed: {e}")))?;
-
         Ok(Self {
             client: Arc::new(Mutex::new(client)),
         })
+    }
+
+    /// Connect to PostgreSQL as the schema-owner migrator role and apply idempotent schema DDL.
+    pub async fn connect_and_migrate(
+        conn_str: &str,
+        ca_file: Option<&Path>,
+    ) -> Result<Self, CentralError> {
+        let store = Self::connect(conn_str, ca_file).await?;
+        {
+            let c = store.client.lock().await;
+            c.batch_execute(SCHEMA_SQL)
+                .await
+                .map_err(|e| CentralError::Storage(format!("schema migration failed: {e}")))?;
+        }
+        Ok(store)
     }
 
     fn advisory_key(account_id: &str) -> i64 {

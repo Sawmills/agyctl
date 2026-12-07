@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use agyctl::auth::oauth::OAuthClientConfig;
 use agyctl::central::owner::RefreshOwner;
 use agyctl::central::server::{CentralAppState, build_router};
+use agyctl::central::sso::SsoManager;
 use agyctl::central::storage::CentralStore;
 use agyctl::central::storage::memory::MemoryStore;
 use agyctl::central::storage::postgres::PostgresStore;
@@ -41,6 +42,11 @@ enum CentralCommand {
         #[arg(long)]
         db_ca_file: Option<PathBuf>,
     },
+    /// Check HTTP health endpoint (used by scratch container HEALTHCHECK).
+    HealthCheck {
+        #[arg(long, default_value = "http://127.0.0.1:8787/health")]
+        url: String,
+    },
     /// Serve the `agyctl-central` HTTP API and web dashboard.
     Serve {
         #[arg(long, default_value = "0.0.0.0:8787")]
@@ -61,9 +67,15 @@ enum CentralCommand {
         /// Quota poll interval in seconds (0 disables background polling).
         #[arg(long, default_value_t = 120)]
         poll_interval_secs: u64,
-        /// Trusted SSO identity header set by ingress/OIDC proxy.
+        /// Trusted SSO identity header used only when `--sso-config` is omitted.
         #[arg(long, default_value = "x-agyctl-sso-user")]
         sso_header: String,
+        /// Google Workspace OIDC config JSON (`issuer`, `client_id`, `client_secret_file`, `allowed_domains`).
+        #[arg(long)]
+        sso_config: Option<PathBuf>,
+        /// Optional explicit company email allow-list (repeatable).
+        #[arg(long)]
+        allow_user: Vec<String>,
     },
 }
 
@@ -93,9 +105,21 @@ async fn run() -> Result<()> {
             let conn = resolve_database_url(database_url)?;
             let ca = db_ca_file
                 .or_else(|| std::env::var_os("AGYCTL_CENTRAL_DB_CA_FILE").map(PathBuf::from));
-            let store = PostgresStore::connect(&conn, ca.as_deref()).await?;
+            let store = PostgresStore::connect_and_migrate(&conn, ca.as_deref()).await?;
             store.check_ready().await?;
             println!("PostgreSQL schema migration verified.");
+        }
+        CentralCommand::HealthCheck { url } => {
+            let resp = reqwest::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .build()?
+                .get(&url)
+                .send()
+                .await
+                .with_context(|| format!("health check request to {url} failed"))?;
+            if !resp.status().is_success() {
+                bail!("health check returned HTTP {}", resp.status());
+            }
         }
         CentralCommand::Serve {
             listen,
@@ -106,9 +130,16 @@ async fn run() -> Result<()> {
             db_ca_file,
             poll_interval_secs,
             sso_header,
+            sso_config,
+            allow_user,
         } => {
             let vault = VaultCipher::from_key_file(&key_file)
                 .with_context(|| format!("failed to load vault key {}", key_file.display()))?;
+
+            let sso = match sso_config {
+                Some(path) => Some(SsoManager::from_config_file(&path, allow_user)?),
+                None => None,
+            };
 
             let store_mode = std::env::var("AGYCTL_CENTRAL_STORE")
                 .unwrap_or_else(|_| "postgres".to_string())
@@ -148,11 +179,14 @@ async fn run() -> Result<()> {
                 owner,
                 public_url,
                 sso_header,
+                sso,
             });
             let router = build_router(state);
             let listener = tokio::net::TcpListener::bind(listen).await?;
             println!("agyctl-central listening on http://{listen}");
-            axum::serve(listener, router).await?;
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown_signal())
+                .await?;
         }
     }
     Ok(())
@@ -177,4 +211,25 @@ fn resolve_database_url(explicit: Option<String>) -> Result<String> {
     Ok(format!(
         "host={host} port={port} dbname={name} user={user} password={pass} sslmode=require"
     ))
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
