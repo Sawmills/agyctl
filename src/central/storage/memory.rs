@@ -124,6 +124,10 @@ impl CentralStore for MemoryStore {
             }
             ch.approved_user = Some(owner_user);
             ch.issued_token = Some(raw_token);
+            let mut machine = machine;
+            if !ch.machine_name.trim().is_empty() {
+                machine.name = ch.machine_name.clone();
+            }
             st.machines.insert(machine.id.clone(), machine.clone());
             self.persist_unlocked(&st)?;
             Ok(machine)

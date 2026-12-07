@@ -1,10 +1,10 @@
-// agyctl-central Mission Control progressive enhancement.
-// Zero external dependencies; strict CSP safe (no inline handlers).
+// agyctl-central progressive enhancement (zero external dependencies, strict CSP safe).
 (() => {
   "use strict";
 
   const THEME_KEY = "agyctl_dash_theme";
   const DEMAND_KEY = "agyctl_dash_demand";
+  const FLEET_TAB_KEY = "agyctl_dash_fleet_tab";
   const REFRESH_MS = 60_000;
 
   let toastTimer = null;
@@ -22,7 +22,7 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       delete el.dataset.visible;
-    }, 2200);
+    }, 2000);
   }
 
   // ---------- Theme Toggle ----------
@@ -38,7 +38,6 @@
         theme === "dark" ||
         (!theme && window.matchMedia("(prefers-color-scheme: dark)").matches);
       btn.setAttribute("aria-label", dark ? "Switch to light mode" : "Switch to dark mode");
-      btn.title = dark ? "Switch to light mode" : "Switch to dark mode";
       btn.textContent = dark ? "Light" : "Dark";
     }
   }
@@ -64,37 +63,51 @@
     });
   }
 
-  // ---------- Workload Demand Switcher ----------
-  function setDemand(mode) {
-    const tabs = document.querySelectorAll(".demand-tab");
-    const panels = document.querySelectorAll(".demand-panel");
+  // ---------- Segmented Tabs (Workload Demand + Fleet Tabs) ----------
+  function activateGroup(tabSelector, panelSelector, attrTab, attrPanel, value) {
+    const tabs = document.querySelectorAll(tabSelector);
+    const panels = document.querySelectorAll(panelSelector);
     if (!tabs.length) return;
     let found = false;
     for (const tab of tabs) {
-      const active = tab.dataset.demand === mode;
+      const active = tab.dataset[attrTab] === value;
       if (active) found = true;
       tab.setAttribute("aria-selected", active ? "true" : "false");
     }
-    const effective = found ? mode : tabs[0].dataset.demand;
+    const effective = found ? value : tabs[0].dataset[attrTab];
     if (!found && tabs[0]) tabs[0].setAttribute("aria-selected", "true");
     for (const panel of panels) {
-      panel.hidden = panel.dataset.demandPanel !== effective;
+      panel.hidden = panel.dataset[attrPanel] !== effective;
     }
   }
 
-  function bindDemandSwitcher() {
-    let saved = "both";
+  function bindTabs() {
+    let demand = "both";
+    let fleet = "machines";
     try {
-      saved = localStorage.getItem(DEMAND_KEY) || "both";
+      demand = localStorage.getItem(DEMAND_KEY) || "both";
+      fleet = localStorage.getItem(FLEET_TAB_KEY) || "machines";
     } catch {}
-    setDemand(saved);
+
+    activateGroup(".demand-tab", ".demand-panel", "demand", "demandPanel", demand);
     for (const tab of document.querySelectorAll(".demand-tab")) {
       tab.addEventListener("click", () => {
         const mode = tab.dataset.demand;
         try {
           localStorage.setItem(DEMAND_KEY, mode);
         } catch {}
-        setDemand(mode);
+        activateGroup(".demand-tab", ".demand-panel", "demand", "demandPanel", mode);
+      });
+    }
+
+    activateGroup(".fleet-tab", ".tab-panel", "fleetTab", "fleetPanel", fleet);
+    for (const tab of document.querySelectorAll(".fleet-tab")) {
+      tab.addEventListener("click", () => {
+        const mode = tab.dataset.fleetTab;
+        try {
+          localStorage.setItem(FLEET_TAB_KEY, mode);
+        } catch {}
+        activateGroup(".fleet-tab", ".tab-panel", "fleetTab", "fleetPanel", mode);
       });
     }
   }
@@ -114,13 +127,13 @@
           await navigator.clipboard.writeText(text);
           button.dataset.copied = "";
           button.textContent = "Copied";
-          showToast("Copied command to clipboard");
+          showToast("Copied to clipboard");
           setTimeout(() => {
             delete button.dataset.copied;
             button.textContent = original;
-          }, 1800);
+          }, 1600);
         } catch {
-          showToast("Clipboard unavailable — select and copy manually");
+          showToast("Select and copy manually");
         }
       });
     }
@@ -133,14 +146,12 @@
         const panel = document.getElementById("connect-drawer");
         if (!panel) return;
         panel.hidden = !panel.hidden;
-        if (!panel.hidden) {
-          panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
+        if (!panel.hidden) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
       });
     }
   }
 
-  // ---------- Account Search & Filter Chips ----------
+  // ---------- Account Search & Filters (5+ accounts) ----------
   function applyAccountFilters() {
     const tbody = document.getElementById("accounts-tbody");
     if (!tbody) return;
@@ -176,17 +187,11 @@
       });
     }
     for (const chip of document.querySelectorAll("[data-filter]")) {
-      chip.setAttribute(
-        "aria-pressed",
-        chip.dataset.filter === currentFilter ? "true" : "false",
-      );
+      chip.setAttribute("aria-pressed", chip.dataset.filter === currentFilter ? "true" : "false");
       chip.addEventListener("click", () => {
         currentFilter = chip.dataset.filter;
         for (const other of document.querySelectorAll("[data-filter]")) {
-          other.setAttribute(
-            "aria-pressed",
-            other.dataset.filter === currentFilter ? "true" : "false",
-          );
+          other.setAttribute("aria-pressed", other.dataset.filter === currentFilter ? "true" : "false");
         }
         applyAccountFilters();
       });
@@ -194,7 +199,7 @@
     applyAccountFilters();
   }
 
-  // ---------- Popovers & URL Disclosures ----------
+  // ---------- Popovers & Disclosures ----------
   function bindPopovers() {
     const menus = [...document.querySelectorAll("details.popover-menu")];
     for (const menu of menus) {
@@ -210,24 +215,18 @@
         if (!panel) return;
         delete menu.dataset.flip;
         const rect = panel.getBoundingClientRect();
-        if (rect.bottom > window.innerHeight - 16) {
-          menu.dataset.flip = "up";
-        }
+        if (rect.bottom > window.innerHeight - 16) menu.dataset.flip = "up";
       });
     }
-
     for (const closeBtn of document.querySelectorAll("[data-close-details]")) {
       closeBtn.addEventListener("click", () => {
         const d = closeBtn.closest("details");
         if (d) d.open = false;
       });
     }
-
     for (const details of document.querySelectorAll("details[data-param]")) {
       const { param, value } = details.dataset;
-      if (new URL(location.href).searchParams.get(param) === value) {
-        details.open = true;
-      }
+      if (new URL(location.href).searchParams.get(param) === value) details.open = true;
       details.addEventListener("toggle", () => {
         const next = new URL(location.href);
         if (details.open) next.searchParams.set(param, value);
@@ -253,14 +252,9 @@
       const prefix = el.dataset.agePrefix || "";
       el.textContent = `${prefix}${formatAge(Math.max(0, base + elapsed))}`;
     }
-    const syncEl = document.getElementById("sync-age");
-    if (syncEl) {
-      const rem = Math.max(0, Math.ceil((REFRESH_MS - (performance.now() - lastSync)) / 1000));
-      syncEl.textContent = inFlight ? "Syncing..." : `Auto-refresh ${rem}s`;
-    }
   }
 
-  // ---------- Non-Disruptive Background Refresh ----------
+  // ---------- Silent 60s Background Refresh ----------
   function userIsInteracting() {
     if (document.querySelector("details.popover-menu[open]")) return true;
     const active = document.activeElement;
@@ -268,16 +262,14 @@
     return false;
   }
 
-  async function refreshDashboard(force = false) {
-    if (inFlight) return;
-    if (!force && (document.hidden || userIsInteracting())) {
+  async function refreshDashboard() {
+    if (inFlight || document.hidden || userIsInteracting()) {
       schedulePoll();
       return;
     }
     const root = document.getElementById("dashboard-root");
     if (!root) return;
     inFlight = true;
-    tick();
     try {
       const resp = await fetch("/dashboard/partial" + location.search, {
         credentials: "same-origin",
@@ -289,47 +281,35 @@
         return;
       }
       if (!resp.ok) throw new Error("refresh failed");
-      const html = await resp.text();
-      const doc = new DOMParser().parseFromString(html, "text/html");
+      const doc = new DOMParser().parseFromString(await resp.text(), "text/html");
       const next = doc.getElementById("dashboard-root");
       if (next) {
         root.replaceWith(next);
         lastSync = performance.now();
         bindAll();
-        if (force) showToast("Dashboard refreshed");
       }
     } catch {
-      if (force) showToast("Refresh failed — retrying shortly");
+      // Quietly retry on next cycle
     } finally {
       inFlight = false;
-      tick();
       schedulePoll();
     }
   }
 
   function schedulePoll() {
     clearTimeout(pollTimer);
-    pollTimer = setTimeout(() => refreshDashboard(false), REFRESH_MS);
-  }
-
-  function bindManualRefresh() {
-    const btn = document.getElementById("manual-refresh");
-    if (btn) {
-      btn.addEventListener("click", () => refreshDashboard(true));
-    }
+    pollTimer = setTimeout(refreshDashboard, REFRESH_MS);
   }
 
   function bindAll() {
-    bindDemandSwitcher();
+    bindTabs();
     bindCopyButtons();
     bindConnectToggle();
     bindAccountFilters();
     bindPopovers();
-    bindManualRefresh();
     tick();
   }
 
-  // Global outside-click & Escape close for popovers
   document.addEventListener("click", (e) => {
     for (const menu of document.querySelectorAll("details.popover-menu[open]")) {
       if (!menu.contains(e.target)) menu.open = false;
@@ -343,7 +323,7 @@
   });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && performance.now() - lastSync > REFRESH_MS / 2) {
-      refreshDashboard(false);
+      refreshDashboard();
     }
   });
 

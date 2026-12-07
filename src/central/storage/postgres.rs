@@ -275,19 +275,25 @@ impl CentralStore for PostgresStore {
         let raw_token = raw_token.to_string();
         Box::pin(async move {
             let c = self.client.lock().await;
-            let updated = c
-                .execute(
+            let row = c
+                .query_opt(
                     "UPDATE agyctl_enrollments
                      SET approved_user = $1, issued_token = $2
-                     WHERE LOWER(user_code) = LOWER($3) AND expires_at > NOW()",
+                     WHERE LOWER(user_code) = LOWER($3) AND expires_at > NOW()
+                     RETURNING machine_name",
                     &[&owner_user, &raw_token, &user_code],
                 )
                 .await
                 .map_err(map_pg_err)?;
-            if updated == 0 {
+            let Some(row) = row else {
                 return Err(CentralError::NotFound(
                     "enrollment code not found or expired".to_string(),
                 ));
+            };
+            let mut machine = machine;
+            let enrolled_name: String = row.get(0);
+            if !enrolled_name.trim().is_empty() {
+                machine.name = enrolled_name;
             }
             c.execute(
                 "INSERT INTO agyctl_machines (id, owner_user, name, token_hash, created_at, last_seen_at, revoked)
