@@ -1,6 +1,6 @@
 [package]
 name = "agyctl"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Multi-account manager, dual-bucket quota monitor, loopback relay, and HA account server for Google Antigravity (agy CLI, Antigravity 2.0 App, and IDE extensions)"
