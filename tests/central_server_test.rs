@@ -475,3 +475,202 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
     assert!(good_delete.status().is_redirection());
     assert!(amir_client.list_accounts().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn central_server_browser_add_and_renew_account_oauth_flow() {
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+
+    // Mock Google OAuth token + userinfo endpoints.
+    let sub_state = Arc::new(std::sync::Mutex::new("sub-google-1".to_string()));
+    let sub_for_userinfo = Arc::clone(&sub_state);
+    let mock_router = Router::new()
+        .route(
+            "/token",
+            post(|| async {
+                Json(serde_json::json!({
+                    "access_token": "ya29.mock-access",
+                    "refresh_token": "1//0mock-refresh-secret",
+                    "expires_in": 3599,
+                    "token_type": "Bearer"
+                }))
+            }),
+        )
+        .route(
+            "/userinfo",
+            get(move || {
+                let sub = sub_for_userinfo.lock().unwrap().clone();
+                async move {
+                    Json(serde_json::json!({
+                        "id": sub,
+                        "email": "amir-ultra@gmail.com",
+                        "name": "Amir"
+                    }))
+                }
+            }),
+        );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultCipher::generate_key_file(&tmp.path().join("vault.key")).unwrap();
+    let store = Arc::new(MemoryStore::in_memory());
+    let oauth_cfg = agyctl::auth::oauth::OAuthClientConfig {
+        client_id: "test-agy-client.apps.googleusercontent.com".to_string(),
+        client_secret: Some("test-secret".to_string()),
+        auth_endpoint: "https://accounts.google.com/o/oauth2/auth".to_string(),
+        token_endpoint: format!("http://{mock_addr}/token"),
+        userinfo_endpoint: format!("http://{mock_addr}/userinfo"),
+        redirect_uri: "https://antigravity.google/oauth-callback".to_string(),
+    };
+    let owner = Arc::new(RefreshOwner::new(
+        store.clone(),
+        vault.clone(),
+        Some(oauth_cfg),
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let state = Arc::new(CentralAppState {
+        store: store.clone(),
+        vault,
+        owner,
+        public_url: base_url.clone(),
+        sso_header: "x-agyctl-sso-user".to_string(),
+        sso: None,
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Dashboard shows Add account CTA when OAuth config is active.
+    let dash = http
+        .get(&base_url)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(dash.contains("/accounts/add"));
+
+    // 2. GET /accounts/add renders form.
+    let add_page = http
+        .get(format!("{base_url}/accounts/add"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_page.status(), reqwest::StatusCode::OK);
+    assert!(
+        add_page
+            .text()
+            .await
+            .unwrap()
+            .contains("Continue to Google sign-in")
+    );
+
+    // 3. POST /accounts/add sets sealed agyctl_acct_login cookie and renders Google OAuth link.
+    let start_resp = http
+        .post(format!("{base_url}/accounts/add"))
+        .header("x-agyctl-sso-user", "amir@sawmills.ai")
+        .form(&[
+            ("csrf", "dev-local-csrf"),
+            ("alias", "ultra-web"),
+            ("label", "Web Ultra"),
+            ("auth_method", "personal"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), reqwest::StatusCode::OK);
+    let set_cookie = start_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.starts_with("agyctl_acct_login="));
+    let step2_html = start_resp.text().await.unwrap();
+    assert!(step2_html.contains("accounts.google.com/o/oauth2/auth"));
+    assert!(step2_html.contains("antigravity.google"));
+
+    // 4. Complete with pasted full callback URL -> saves account in vault!
+    let done_resp = http
+        .post(format!("{base_url}/accounts/login/complete"))
+        .header("x-agyctl-sso-user", "amir@sawmills.ai")
+        .header("cookie", &set_cookie)
+        .form(&[
+            ("csrf", "dev-local-csrf"),
+            (
+                "code",
+                "https://antigravity.google/oauth-callback?code=4/0mockcode123",
+            ),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert!(done_resp.status().is_redirection());
+    let accounts = agyctl::central::storage::CentralStore::list_accounts_for_user(
+        store.as_ref(),
+        "amir@sawmills.ai",
+    )
+    .await
+    .unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].alias, "ultra-web");
+    assert_eq!(accounts[0].label.as_deref(), Some("Web Ultra"));
+    assert_eq!(
+        accounts[0].identity.email.as_deref(),
+        Some("amir-ultra@gmail.com")
+    );
+
+    // 5. Renew rejects signing into a DIFFERENT Google account (identity mismatch).
+    let renew_start = http
+        .post(format!("{base_url}/accounts/renew"))
+        .header("x-agyctl-sso-user", "amir@sawmills.ai")
+        .form(&[("csrf", "dev-local-csrf"), ("alias", "ultra-web")])
+        .send()
+        .await
+        .unwrap();
+    let renew_cookie = renew_start
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    *sub_state.lock().unwrap() = "sub-different-person".to_string();
+    let mismatch = http
+        .post(format!("{base_url}/accounts/login/complete"))
+        .header("x-agyctl-sso-user", "amir@sawmills.ai")
+        .header("cookie", &renew_cookie)
+        .form(&[("csrf", "dev-local-csrf"), ("code", "4/0mockcode456")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), reqwest::StatusCode::OK);
+    assert!(
+        mismatch
+            .text()
+            .await
+            .unwrap()
+            .contains("different Google account")
+    );
+}

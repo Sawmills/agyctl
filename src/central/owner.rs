@@ -41,6 +41,11 @@ impl RefreshOwner {
         }
     }
 
+    /// Runtime Google OAuth client config used for token refresh and browser account onboarding.
+    pub fn oauth_config(&self) -> Option<&OAuthClientConfig> {
+        self.oauth_cfg.as_ref()
+    }
+
     /// Return a fresh, **access-token-only** envelope (`refresh_token` stripped) for `account`.
     ///
     /// If the stored access token is within 5 minutes of expiry and OAuth client config is present,

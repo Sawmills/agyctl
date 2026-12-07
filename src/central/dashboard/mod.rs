@@ -33,6 +33,7 @@ pub struct DashboardContext<'a> {
     pub enroll_machine_name: Option<&'a str>,
     pub notice: Option<&'a str>,
     pub error: Option<&'a str>,
+    pub browser_add_enabled: bool,
 }
 
 /// Render the full HTML document for `GET /`.
@@ -49,4 +50,32 @@ pub fn render_dashboard_partial(
     ctx: &DashboardContext<'_>,
 ) -> String {
     render::render_root_fragment(snapshot, ctx)
+}
+
+/// Render the Step 1 "Add an Antigravity account" page (`GET /accounts/add`).
+pub fn render_add_account_page(
+    signed_in_user: Option<&str>,
+    csrf_token: &str,
+    error: Option<&str>,
+) -> String {
+    render::render_add_account_page(signed_in_user, csrf_token, error)
+}
+
+/// Render the Step 2 "Open Google sign-in & paste code" page (`POST /accounts/add` / `POST /accounts/renew`).
+pub fn render_oauth_code_page(
+    signed_in_user: Option<&str>,
+    alias: &str,
+    renew: bool,
+    authorize_url: &str,
+    csrf_token: &str,
+    error: Option<&str>,
+) -> String {
+    render::render_oauth_code_page(
+        signed_in_user,
+        alias,
+        renew,
+        authorize_url,
+        csrf_token,
+        error,
+    )
 }

@@ -65,7 +65,7 @@ pub(super) fn render_root_fragment(
     let enroll_html = render_enroll_banner(ctx);
 
     if snap.accounts.is_empty() {
-        let onboarding = render_onboarding_hero(snap.public_url);
+        let onboarding = render_onboarding_hero(snap.public_url, ctx.browser_add_enabled);
         let machines_if_any = if snap.machines.is_empty() {
             String::new()
         } else {
@@ -166,31 +166,40 @@ fn render_enroll_banner(ctx: &DashboardContext<'_>) -> String {
     )
 }
 
-fn render_onboarding_hero(public_url: &str) -> String {
+fn render_onboarding_hero(public_url: &str, browser_add_enabled: bool) -> String {
     let server = if public_url.is_empty() {
         "https://agyctl.ue1.staging.plat.sm-svc.com"
     } else {
         public_url
     };
     let connect_cmd = format!("agyctl connect --server {}", shell_quote(server));
+    let browser_cta = if browser_add_enabled {
+        r#"<div class="onboard-cta">
+    <a class="btn primary" href="/accounts/add">Add account</a>
+    <span class="onboard-divider">or connect a machine from your terminal below</span>
+  </div>"#
+    } else {
+        ""
+    };
     format!(
         r#"<section class="panel onboarding" aria-labelledby="onboard-title">
   <div>
     <h1 id="onboard-title">No server accounts yet</h1>
-    <p class="onboarding-lede">Connect a machine with this Google account, then migrate your local Antigravity profiles. Your refresh tokens stay sealed in this server's vault.</p>
+    <p class="onboarding-lede">Add a Google Antigravity account directly here, or connect a machine and migrate your local profiles. Refresh tokens stay sealed in this server's vault.</p>
   </div>
+  {browser_cta}
   <div class="onboard-steps">
     <div class="onboard-step">
       <div class="onboard-step-label">1. Connect your machine <span>(opens browser to approve)</span></div>
       {}
     </div>
     <div class="onboard-step">
-      <div class="onboard-step-label">2. Upload your accounts <span>(or run <code>agyctl login &lt;alias&gt;</code>)</span></div>
+      <div class="onboard-step-label">2. Upload existing accounts <span>(or run <code>agyctl login &lt;alias&gt;</code>)</span></div>
       {}
     </div>
   </div>
 </section>"#,
-        render_command("cmd-onboard-connect", &connect_cmd, true),
+        render_command("cmd-onboard-connect", &connect_cmd, !browser_add_enabled),
         render_command("cmd-onboard-migrate", "agyctl migrate", false),
     )
 }
@@ -662,6 +671,17 @@ fn render_accounts_section(
         ""
     };
 
+    let add_btn = if ctx.browser_add_enabled {
+        r#"<a class="btn sm primary" href="/accounts/add">Add account</a>"#
+    } else {
+        ""
+    };
+    let connect_cls = if ctx.browser_add_enabled {
+        "btn sm"
+    } else {
+        "btn sm primary"
+    };
+
     format!(
         r#"<section id="accounts" class="section" aria-labelledby="accounts-title">
   <div class="section-head">
@@ -671,7 +691,8 @@ fn render_accounts_section(
     </div>
     <div class="section-actions">
       <form method="post" action="/ui/accounts/refresh-all"><input type="hidden" name="csrf" value="{}"><button class="btn sm" type="submit">Refresh</button></form>
-      <button class="btn sm primary" type="button" data-toggle-connect>Connect machine</button>
+      <button class="{connect_cls}" type="button" data-toggle-connect>Connect machine</button>
+      {add_btn}
     </div>
   </div>
   <div class="panel">
@@ -852,12 +873,27 @@ fn render_account_manage_popover(
         );
     }
 
+    let renew_section = if ctx.browser_add_enabled {
+        format!(
+            r#"<div class="popover-section">
+  <form class="inline-form" method="post" action="/accounts/renew">
+    <input type="hidden" name="csrf" value="{csrf}" />
+    <input type="hidden" name="alias" value="{alias}" />
+    <button class="btn sm" type="submit">Renew Google login</button>
+  </form>
+</div>"#
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         r#"<details class="popover-menu">
   <summary class="btn xs ghost">Manage</summary>
   <div class="popover">
     <div class="popover-head"><span>Manage</span><code>{alias}</code></div>
     {refresh_section}
+    {renew_section}
     <div class="popover-section">
       <span class="popover-label">Label</span>
       <form class="inline-form" method="post" action="/ui/accounts/label">
@@ -1210,6 +1246,142 @@ fn render_activity_panel(snap: &DashboardSnapshot<'_>, now: DateTime<Utc>) -> St
         );
     }
     format!(r#"<div class="audit-list">{items}</div>"#)
+}
+
+// ---------- Action Pages (Add / Renew Account) ----------
+
+fn render_action_frame(
+    signed_in_user: Option<&str>,
+    title: &str,
+    error: Option<&str>,
+    body: &str,
+) -> String {
+    let identity = match signed_in_user {
+        Some(email) => format!(
+            r#"<span class="email" translate="no">{}</span><button class="btn sm ghost" type="button" id="theme-toggle">Dark</button>"#,
+            escape_html(email)
+        ),
+        None => r#"<span class="email">Local mode</span><button class="btn sm ghost" type="button" id="theme-toggle">Dark</button>"#.to_string(),
+    };
+    let err_html = match error.filter(|s| !s.trim().is_empty()) {
+        Some(msg) => format!(
+            r#"<div class="flash bad" role="alert"><span>{}</span></div>"#,
+            escape_html(msg)
+        ),
+        None => String::new(),
+    };
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>{} · agyctl-central</title>
+  <link rel="icon" href="{FAVICON_DATA_URI}" />
+  <link rel="stylesheet" href="/assets/dashboard.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="wordmark" href="/" translate="no" aria-label="agyctl-central">
+        <span class="wordmark-mark">{BRAND_ICON}</span>
+        <span>agyctl</span>
+      </a>
+      <div class="identity">{identity}</div>
+    </div>
+  </header>
+  <main id="main" class="wrap dashboard-main">
+    <div class="action-shell">
+      <a class="back-link" href="/">← Back to accounts</a>
+      {err_html}
+      <section class="panel action-card">
+        <h1>{}</h1>
+        {body}
+      </section>
+    </div>
+  </main>
+  <script src="/assets/dashboard.js" defer></script>
+</body>
+</html>"##,
+        escape_html(title),
+        escape_html(title),
+    )
+}
+
+pub(super) fn render_add_account_page(
+    signed_in_user: Option<&str>,
+    csrf_token: &str,
+    error: Option<&str>,
+) -> String {
+    let body = format!(
+        r#"<p class="action-lede">Name the account, then sign in with the Google account you want to store in this server's encrypted vault.</p>
+<form class="action-form" method="post" action="/accounts/add">
+  <input type="hidden" name="csrf" value="{}" />
+  <div class="form-field">
+    <label for="alias">Alias</label>
+    <input id="alias" class="field-input" name="alias" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="e.g. ultra-1" />
+    <span class="hint">Short handle used with <code>agyctl use &lt;alias&gt;</code> (letters, digits, <code>-</code>, <code>_</code>).</span>
+  </div>
+  <div class="form-field">
+    <label for="label">Label (optional)</label>
+    <input id="label" class="field-input" name="label" maxlength="64" autocomplete="off" placeholder="e.g. Primary Ultra" />
+  </div>
+  <div class="form-field">
+    <label for="auth_method">Account type</label>
+    <select id="auth_method" class="field-select" name="auth_method">
+      <option value="personal" selected>Personal Google Account (Ultra / Pro / Free)</option>
+      <option value="business">Business / Gemini Enterprise</option>
+    </select>
+  </div>
+  <div>
+    <button class="btn primary" type="submit">Continue to Google sign-in</button>
+  </div>
+</form>"#,
+        escape_html(csrf_token),
+    );
+    render_action_frame(signed_in_user, "Add an Antigravity account", error, &body)
+}
+
+pub(super) fn render_oauth_code_page(
+    signed_in_user: Option<&str>,
+    alias: &str,
+    renew: bool,
+    authorize_url: &str,
+    csrf_token: &str,
+    error: Option<&str>,
+) -> String {
+    let verb = if renew { "Renew" } else { "Add" };
+    let title = format!("{verb} {alias}");
+    let body = format!(
+        r#"<p class="action-lede">Sign in with the Google account for <strong translate="no">{}</strong>, then paste the authorization code (or full callback URL) below within 10 minutes.</p>
+<div class="oauth-steps">
+  <div class="oauth-step">
+    <div class="oauth-step-title">1. Open Google sign-in</div>
+    <p>Choose the Google account you want to connect and grant Antigravity access.</p>
+    <div>
+      <a class="btn accent" href="{}" target="_blank" rel="noopener noreferrer">Open Google sign-in ↗</a>
+    </div>
+  </div>
+  <div class="oauth-step">
+    <div class="oauth-step-title">2. Paste the authorization code</div>
+    <p>After signing in, copy the code shown on <code>antigravity.google/oauth-callback</code> (or copy the page URL) and paste it here.</p>
+    <form class="action-form" method="post" action="/accounts/login/complete">
+      <input type="hidden" name="csrf" value="{}" />
+      <div class="form-field">
+        <label for="code">Authorization code or callback URL</label>
+        <input id="code" class="field-input" name="code" required autocomplete="off" spellcheck="false" placeholder="4/0A... or https://antigravity.google/oauth-callback?code=..." />
+      </div>
+      <div>
+        <button class="btn primary" type="submit">Save account</button>
+      </div>
+    </form>
+  </div>
+</div>"#,
+        escape_html(alias),
+        escape_html(authorize_url),
+        escape_html(csrf_token),
+    );
+    render_action_frame(signed_in_user, &title, error, &body)
 }
 
 // ---------- Helpers ----------

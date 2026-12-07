@@ -1363,6 +1363,114 @@ details.disclosure > summary {
   color: var(--ink-3);
 }
 
+/* ---------- Action Pages (Add / Renew Account) ---------- */
+.action-shell {
+  max-width: 560px;
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.8125rem;
+  color: var(--ink-2);
+  width: fit-content;
+}
+
+.back-link:hover {
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.action-card {
+  padding: 26px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.action-card h1 {
+  font-size: 1.3rem;
+}
+
+.action-lede {
+  color: var(--ink-2);
+  font-size: 0.86rem;
+}
+
+.action-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.form-field label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.form-field .hint {
+  font-size: 0.75rem;
+  color: var(--ink-3);
+}
+
+.form-field .field-input,
+.form-field .field-select {
+  padding: 8px 11px;
+  font-size: 0.86rem;
+  border-radius: var(--radius-sm);
+}
+
+.oauth-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.oauth-step {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  background: var(--sunken);
+  border: 1px solid var(--line);
+}
+
+.oauth-step-title {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.oauth-step p {
+  font-size: 0.8rem;
+  color: var(--ink-2);
+}
+
+.onboard-cta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.onboard-divider {
+  font-size: 0.78rem;
+  color: var(--ink-3);
+}
+
 @media (max-width: 860px) {
   .hero-body {
     grid-template-columns: 1fr;

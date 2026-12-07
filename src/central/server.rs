@@ -11,11 +11,15 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::auth::AntigravityKeyringEnvelope;
 use crate::auth::identity::{AccountIdentity, verify_replacement};
+use crate::auth::oauth::{
+    build_antigravity_authorize_url, exchange_google_auth_code, fetch_userinfo,
+    parse_pasted_auth_code,
+};
+use crate::auth::{AntigravityKeyringEnvelope, AuthMethod};
 use crate::central::dashboard::{
-    DashboardContext, DashboardSnapshot, SCRIPT_JS, STYLE_CSS, render_dashboard_html,
-    render_dashboard_partial,
+    DashboardContext, DashboardSnapshot, SCRIPT_JS, STYLE_CSS, render_add_account_page,
+    render_dashboard_html, render_dashboard_partial, render_oauth_code_page,
 };
 use crate::central::owner::RefreshOwner;
 use crate::central::sso::{
@@ -31,6 +35,9 @@ use crate::config::validate_alias;
 use crate::error::CentralError;
 use crate::quota::{QuotaGroup, QuotaSnapshot};
 use crate::store::PlanTier;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sha2::{Digest, Sha256};
 
 /// Shared server application state.
 pub struct CentralAppState {
@@ -77,6 +84,12 @@ pub fn build_router(state: Arc<CentralAppState>) -> Router {
         .route("/auth/logout", post(auth_logout_handler))
         .route("/enroll/approve", post(browser_enroll_approve))
         // Browser dashboard actions (CSRF + same-origin guarded)
+        .route(
+            "/accounts/add",
+            get(ui_add_account_page).post(ui_start_add_account),
+        )
+        .route("/accounts/renew", post(ui_start_renew_account))
+        .route("/accounts/login/complete", post(ui_complete_account_login))
         .route("/ui/accounts/refresh", post(ui_refresh_account))
         .route("/ui/accounts/refresh-all", post(ui_refresh_all_accounts))
         .route("/ui/accounts/label", post(ui_label_account))
@@ -292,6 +305,7 @@ async fn dashboard_handler(
         enroll_machine_name: None,
         notice,
         error: query.error.as_deref(),
+        browser_add_enabled: st.owner.oauth_config().is_some(),
     };
 
     let mut resp = Html(render_dashboard_html(&snap, &ctx)).into_response();
@@ -334,6 +348,7 @@ async fn dashboard_partial_handler(
         enroll_machine_name: None,
         notice: None,
         error: None,
+        browser_add_enabled: st.owner.oauth_config().is_some(),
     };
 
     let mut resp = Html(render_dashboard_partial(&snap, &ctx)).into_response();
@@ -408,6 +423,420 @@ fn redirect_error(msg: &str) -> Response {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+const ACCOUNT_LOGIN_COOKIE_NAME: &str = "agyctl_acct_login";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingAccountLogin {
+    owner_user: String,
+    alias: String,
+    label: Option<String>,
+    auth_method: String,
+    renew: bool,
+    code_verifier: String,
+    state: String,
+    exp: i64,
+}
+
+fn build_sealed_cookie(
+    name: &str,
+    sealed_val: &str,
+    max_age_secs: i64,
+    public_url: &str,
+) -> String {
+    let secure = if public_url.trim_start().starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!("{name}={sealed_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}")
+}
+
+fn read_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == name
+            {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn pkce_challenge_s256(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn html_page(body: String) -> Response {
+    let mut resp = Html(body).into_response();
+    apply_html_security_headers(&mut resp);
+    resp
+}
+
+async fn ui_add_account_page(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let session = match &st.sso {
+        Some(sso) => match sso.verify_session(&headers, &st.vault) {
+            Some(sess) => Some(sess),
+            None => {
+                let encoded = encode_query_component("/accounts/add");
+                return Redirect::to(&format!("/auth/login?next={encoded}")).into_response();
+            }
+        },
+        None => None,
+    };
+    if st.owner.oauth_config().is_none() {
+        return redirect_error(
+            "Browser account sign-in is not configured on this server (missing AGYCTL_OAUTH_CLIENT_ID).",
+        );
+    }
+    let csrf = session
+        .as_ref()
+        .map(|s| s.csrf.as_str())
+        .unwrap_or(DEV_LOCAL_CSRF);
+    html_page(render_add_account_page(
+        session.as_ref().map(|s| s.email.as_str()),
+        csrf,
+        None,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UiAddAccountForm {
+    csrf: String,
+    alias: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    auth_method: String,
+}
+
+async fn ui_start_add_account(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiAddAccountForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let Some(oauth_cfg) = st.owner.oauth_config() else {
+        return Ok(redirect_error(
+            "Browser account sign-in is not configured on this server.",
+        ));
+    };
+    let signed_in = st.sso.is_some().then_some(user.as_str());
+    let alias = form.alias.trim();
+    if let Err(e) = validate_alias(alias) {
+        return Ok(html_page(render_add_account_page(
+            signed_in,
+            &form.csrf,
+            Some(&format!("Invalid alias `{alias}`: {e}")),
+        )));
+    }
+    if st.store.get_account_by_alias(&user, alias).await?.is_some() {
+        return Ok(html_page(render_add_account_page(
+            signed_in,
+            &form.csrf,
+            Some(&format!(
+                "Account `{alias}` already exists. Pick a different alias or use Manage -> Renew Google login."
+            )),
+        )));
+    }
+    let label = {
+        let t = form.label.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.chars().take(64).collect::<String>())
+        }
+    };
+    let auth_method = match form.auth_method.trim().to_ascii_lowercase().as_str() {
+        "business" => "business".to_string(),
+        _ => "personal".to_string(),
+    };
+    start_browser_account_oauth(
+        &st,
+        oauth_cfg,
+        user,
+        alias,
+        label,
+        auth_method,
+        false,
+        &form.csrf,
+    )
+}
+
+async fn ui_start_renew_account(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiAliasForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let Some(oauth_cfg) = st.owner.oauth_config() else {
+        return Ok(redirect_error(
+            "Browser account sign-in is not configured on this server.",
+        ));
+    };
+    let alias = form.alias.trim();
+    let Some(existing) = st.store.get_account_by_alias(&user, alias).await? else {
+        return Ok(redirect_error(&format!("Account `{alias}` not found.")));
+    };
+    if !existing.owner_user.eq_ignore_ascii_case(&user) {
+        return Ok(redirect_error(
+            "Only the account owner can renew its login.",
+        ));
+    }
+    start_browser_account_oauth(
+        &st,
+        oauth_cfg,
+        user,
+        &existing.alias,
+        existing.label,
+        existing.identity.auth_method.as_envelope_str().to_string(),
+        true,
+        &form.csrf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_browser_account_oauth(
+    st: &CentralAppState,
+    oauth_cfg: &crate::auth::oauth::OAuthClientConfig,
+    owner_user: String,
+    alias: &str,
+    label: Option<String>,
+    auth_method: String,
+    renew: bool,
+    csrf: &str,
+) -> Result<Response, CentralError> {
+    let code_verifier = generate_secret_token("pkce");
+    let code_challenge = pkce_challenge_s256(&code_verifier);
+    let state = generate_secret_token("st");
+    let authorize_url = build_antigravity_authorize_url(oauth_cfg, &state, &code_challenge)
+        .map_err(|e| CentralError::Storage(e.to_string()))?;
+
+    let pending = PendingAccountLogin {
+        owner_user: owner_user.clone(),
+        alias: alias.to_string(),
+        label,
+        auth_method,
+        renew,
+        code_verifier,
+        state,
+        exp: (Utc::now() + Duration::minutes(10)).timestamp(),
+    };
+    let sealed = st.vault.seal_json(&pending)?;
+    let cookie = build_sealed_cookie(ACCOUNT_LOGIN_COOKIE_NAME, &sealed, 600, &st.public_url);
+    let signed_in = st.sso.is_some().then_some(owner_user.as_str());
+
+    let mut resp = html_page(render_oauth_code_page(
+        signed_in,
+        alias,
+        renew,
+        &authorize_url,
+        csrf,
+        None,
+    ));
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct UiCompleteAccountLoginForm {
+    csrf: String,
+    code: String,
+}
+
+async fn ui_complete_account_login(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Form(form): Form<UiCompleteAccountLoginForm>,
+) -> Result<Response, CentralError> {
+    let user = verify_browser_mutation(&st, &headers, &form.csrf)?;
+    let Some(oauth_cfg) = st.owner.oauth_config() else {
+        return Ok(redirect_error(
+            "Browser account sign-in is not configured on this server.",
+        ));
+    };
+    let signed_in = st.sso.is_some().then_some(user.as_str());
+
+    let Some(raw_cookie) = read_cookie_value(&headers, ACCOUNT_LOGIN_COOKIE_NAME) else {
+        return Ok(redirect_error(
+            "Sign-in session expired or missing. Start Add Account again.",
+        ));
+    };
+    let Ok(pending) = st.vault.unseal_json::<PendingAccountLogin>(&raw_cookie) else {
+        return Ok(redirect_error(
+            "Invalid sign-in session. Start Add Account again.",
+        ));
+    };
+    if pending.exp < Utc::now().timestamp() {
+        return Ok(redirect_error(
+            "Sign-in window (10 minutes) expired. Start Add Account again.",
+        ));
+    }
+    if !pending.owner_user.eq_ignore_ascii_case(&user) {
+        return Err(CentralError::Forbidden(
+            "sign-in session belongs to a different user".into(),
+        ));
+    }
+
+    let authorize_url = build_antigravity_authorize_url(
+        oauth_cfg,
+        &pending.state,
+        &pkce_challenge_s256(&pending.code_verifier),
+    )
+    .unwrap_or_default();
+
+    let auth_code = match parse_pasted_auth_code(&form.code, Some(&pending.state)) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(html_page(render_oauth_code_page(
+                signed_in,
+                &pending.alias,
+                pending.renew,
+                &authorize_url,
+                &form.csrf,
+                Some(&e.to_string()),
+            )));
+        }
+    };
+
+    let http = reqwest::Client::new();
+    let token =
+        match exchange_google_auth_code(&http, oauth_cfg, &auth_code, &pending.code_verifier).await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                return Ok(html_page(render_oauth_code_page(
+                    signed_in,
+                    &pending.alias,
+                    pending.renew,
+                    &authorize_url,
+                    &form.csrf,
+                    Some(&format!("Google rejected the code: {e}")),
+                )));
+            }
+        };
+
+    let userinfo = fetch_userinfo(&http, &oauth_cfg.userinfo_endpoint, &token.access_token)
+        .await
+        .ok();
+    let email = userinfo.as_ref().and_then(|u| u.email.clone());
+    let auth_method = AuthMethod::from_envelope_str(&pending.auth_method);
+    let identity = AccountIdentity::new(
+        userinfo.as_ref().and_then(|u| u.id.clone()),
+        email.clone(),
+        userinfo.as_ref().and_then(|u| u.hd.clone()),
+        auth_method.clone(),
+        None,
+        None,
+    );
+
+    let existing = st.store.get_account_by_alias(&user, &pending.alias).await?;
+    if let Some(prev) = &existing {
+        if !prev.owner_user.eq_ignore_ascii_case(&user) {
+            return Ok(redirect_error("Only the owner can update this account."));
+        }
+        if let Err(e) = verify_replacement(&pending.alias, &prev.identity, &identity, false) {
+            return Ok(html_page(render_oauth_code_page(
+                signed_in,
+                &pending.alias,
+                pending.renew,
+                &authorize_url,
+                &form.csrf,
+                Some(&format!(
+                    "Signed into a different Google account than `{}`: {e}",
+                    pending.alias
+                )),
+            )));
+        }
+    }
+
+    let envelope = AntigravityKeyringEnvelope {
+        token: token.clone(),
+        auth_method: auth_method.as_envelope_str().to_string(),
+        id_token_email: email.clone().unwrap_or_default(),
+        writer_id: "agyctl-central-web".to_string(),
+    };
+    let sealed_envelope = st.vault.seal_json(&envelope)?;
+
+    // Immediately fetch live dual-pool quota & plan tier (best-effort so account still saves).
+    let live_quota = crate::quota::fetch::fetch_quota_direct(&http, &token.access_token, None)
+        .await
+        .ok();
+    let plan_tier = live_quota
+        .as_ref()
+        .map(|q| q.plan_tier.clone())
+        .filter(|t| *t != PlanTier::Unknown)
+        .or_else(|| existing.as_ref().map(|e| e.plan_tier.clone()))
+        .unwrap_or(PlanTier::Unknown);
+    let quota = live_quota
+        .or_else(|| existing.as_ref().map(|e| e.quota.clone()))
+        .unwrap_or_default();
+
+    let now = Utc::now();
+    let record = ServerAccountRecord {
+        id: existing
+            .as_ref()
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        owner_user: user.clone(),
+        alias: pending.alias.clone(),
+        label: pending
+            .label
+            .clone()
+            .or_else(|| existing.as_ref().and_then(|e| e.label.clone())),
+        identity,
+        plan_tier,
+        encrypted_envelope: sealed_envelope,
+        quota,
+        created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+        updated_at: now,
+    };
+    let saved = st.store.upsert_account(record).await?;
+    let action = if pending.renew {
+        "account.renew"
+    } else {
+        "account.add"
+    };
+    let _ = st
+        .store
+        .record_audit(AuditEvent {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now,
+            actor: user,
+            action: action.to_string(),
+            target: saved.alias.clone(),
+            detail: format!(
+                "saved via browser Google OAuth ({})",
+                email.as_deref().unwrap_or("verified")
+            ),
+        })
+        .await;
+
+    let msg = if pending.renew {
+        format!("Renewed Google login for `{}`.", saved.alias)
+    } else {
+        format!("Added account `{}` to vault.", saved.alias)
+    };
+    let mut resp = redirect_notice(&msg);
+    if let Ok(clear_val) =
+        HeaderValue::from_str(&clear_cookie(ACCOUNT_LOGIN_COOKIE_NAME, &st.public_url))
+    {
+        resp.headers_mut().append(header::SET_COOKIE, clear_val);
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
