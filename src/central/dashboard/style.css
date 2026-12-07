@@ -1471,6 +1471,18 @@ details.disclosure > summary {
   color: var(--ink-3);
 }
 
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.offer-reason {
+  font-size: 0.74rem;
+  color: var(--ink-3);
+  line-height: 1.35;
+}
+
 @media (max-width: 860px) {
   .hero-body {
     grid-template-columns: 1fr;

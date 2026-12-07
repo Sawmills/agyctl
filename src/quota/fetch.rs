@@ -15,9 +15,10 @@ use crate::error::QuotaError;
 use crate::quota::{BankedReset, QuotaBucket, QuotaSnapshot};
 use crate::store::PlanTier;
 
+pub const DEFAULT_AICODE_BASE: &str = "https://aicode.googleapis.com";
 pub const DEFAULT_CLOUDCODE_BASE: &str = "https://daily-cloudcode-pa.googleapis.com";
 pub const FALLBACK_CLOUDCODE_BASE: &str = "https://cloudcode-pa.googleapis.com";
-const USER_AGENT: &str = "antigravity-cli/1.5.24";
+const USER_AGENT: &str = "antigravity-cli/1.5.25";
 
 /// Parse the JSON output emitted by `agy usage --json`.
 pub fn parse_agy_usage_json(raw: &str) -> Result<QuotaSnapshot, QuotaError> {
@@ -169,9 +170,32 @@ pub async fn fetch_quota_direct(
         None => serde_json::json!({}),
     };
 
-    // 2. POST /v1internal:retrieveUserQuotaSummary -> groups[] + bankedResets[].
+    // 2. GET https://aicode.googleapis.com/v1alpha/remote:getUserQuotaSummary
+    // Returns both Gemini (5h + weekly) and Claude/GPT (5h + weekly) plus `bankedResets[]`
+    // for AICode-routed accounts (Google AI Pro/Ultra/Enterprise).
+    let mut got_summary = false;
+    if base_url.is_none() || std::env::var("AGYCTL_AICODE_BASE").is_ok() {
+        let aicode_base = resolve_aicode_base();
+        let aicode_url = format!("{aicode_base}/v1alpha/remote:getUserQuotaSummary");
+        if let Ok(resp) = client
+            .get(&aicode_url)
+            .timeout(Duration::from_secs(12))
+            .header("User-Agent", USER_AGENT)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+        {
+            apply_quota_summary_json(&mut snap, &val);
+            got_summary = true;
+        }
+    }
+
+    // 3. POST /v1internal:retrieveUserQuotaSummary -> fallback / merge for non-AICode accounts
+    // or any buckets/resets only exposed on cloudcode-pa.
     let summary_url = format!("{base}/v1internal:retrieveUserQuotaSummary");
-    let summary_resp = client
+    match client
         .post(&summary_url)
         .timeout(Duration::from_secs(12))
         .header("User-Agent", USER_AGENT)
@@ -179,23 +203,42 @@ pub async fn fetch_quota_direct(
         .json(&proj_payload)
         .send()
         .await
-        .map_err(|e| QuotaError::FetchFailed(e.to_string()))?;
-
-    let status = summary_resp.status();
-    if !status.is_success() {
-        return Err(QuotaError::FetchFailed(format!(
-            "retrieveUserQuotaSummary returned HTTP {}",
-            status.as_u16()
-        )));
+    {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(summary_val) = resp.json::<serde_json::Value>().await {
+                let mut ccpa = QuotaSnapshot::default();
+                apply_quota_summary_json(&mut ccpa, &summary_val);
+                if snap.gemini_5h.is_none() {
+                    snap.gemini_5h = ccpa.gemini_5h;
+                }
+                if snap.gemini_weekly.is_none() {
+                    snap.gemini_weekly = ccpa.gemini_weekly;
+                }
+                if snap.third_party_5h.is_none() {
+                    snap.third_party_5h = ccpa.third_party_5h;
+                }
+                if snap.third_party_weekly.is_none() {
+                    snap.third_party_weekly = ccpa.third_party_weekly;
+                }
+                if snap.banked_resets.is_empty() && !ccpa.banked_resets.is_empty() {
+                    snap.banked_resets = ccpa.banked_resets;
+                }
+            }
+        }
+        Ok(resp) if !got_summary => {
+            return Err(QuotaError::FetchFailed(format!(
+                "retrieveUserQuotaSummary returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        Err(e) if !got_summary => {
+            return Err(QuotaError::FetchFailed(e.to_string()));
+        }
+        _ => {}
     }
-    let summary_val: serde_json::Value = summary_resp
-        .json()
-        .await
-        .map_err(|e| QuotaError::FetchFailed(format!("invalid quota summary JSON: {e}")))?;
-    apply_quota_summary_json(&mut snap, &summary_val);
 
-    // 3. If Gemini buckets were omitted by summary, enrich from /v1internal:fetchAvailableModels.
-    if snap.gemini_5h.is_none() || snap.gemini_weekly.is_none() {
+    // 4. If 5h buckets were omitted by summary, enrich from /v1internal:fetchAvailableModels.
+    if snap.gemini_5h.is_none() || snap.third_party_5h.is_none() {
         let models_url = format!("{base}/v1internal:fetchAvailableModels");
         if let Ok(resp) = client
             .post(&models_url)
@@ -215,8 +258,9 @@ pub async fn fetch_quota_direct(
     Ok(snap)
 }
 
-/// Claim/redeem a banked quota reset via `POST /v1internal:claimBankedQuotaReset` with an explicit
-/// idempotency `request_id` so ambiguous retries never double-spend a reset.
+/// Claim/redeem a banked quota reset via `POST https://aicode.googleapis.com/v1alpha:claimBankedQuotaReset`
+/// (with fallback to `POST /v1internal:claimBankedQuotaReset`), using an explicit idempotency
+/// `request_id` so ambiguous retries never double-spend a reset.
 pub async fn claim_banked_quota_reset(
     client: &reqwest::Client,
     access_token: &str,
@@ -225,6 +269,33 @@ pub async fn claim_banked_quota_reset(
     project: Option<&str>,
     base_url: Option<&str>,
 ) -> Result<QuotaSnapshot, QuotaError> {
+    if base_url.is_none() || std::env::var("AGYCTL_AICODE_BASE").is_ok() {
+        let aicode_base = resolve_aicode_base();
+        let aicode_url = format!("{aicode_base}/v1alpha:claimBankedQuotaReset");
+        let aicode_payload = serde_json::json!({
+            "resetId": reset_id,
+            "requestId": request_id,
+        });
+        if let Ok(resp) = client
+            .post(&aicode_url)
+            .timeout(Duration::from_secs(15))
+            .header("User-Agent", USER_AGENT)
+            .bearer_auth(access_token)
+            .json(&aicode_payload)
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+        {
+            let mut snap = QuotaSnapshot {
+                fetched_at: Some(Utc::now()),
+                ..QuotaSnapshot::default()
+            };
+            apply_quota_summary_json(&mut snap, &val);
+            return Ok(snap);
+        }
+    }
+
     let base = resolve_base(base_url);
     let url = format!("{base}/v1internal:claimBankedQuotaReset");
     let mut payload = serde_json::json!({
@@ -274,9 +345,14 @@ pub async fn claim_banked_quota_reset(
     Ok(snap)
 }
 
-/// Parse `RetrieveUserQuotaSummaryResponse` (or `ClaimBankedQuotaResetResponse.quotaSummary`).
+/// Parse `RetrieveUserQuotaSummaryResponse`, `GetUserQuotaSummaryResponse` (`summary.response`),
+/// or `ClaimBankedQuotaResetResponse` (`quotaSummary`).
 pub fn apply_quota_summary_json(snap: &mut QuotaSnapshot, body: &serde_json::Value) {
-    let root = body.get("quotaSummary").unwrap_or(body);
+    let root = body
+        .pointer("/summary/response")
+        .or_else(|| body.get("response"))
+        .or_else(|| body.get("quotaSummary"))
+        .unwrap_or(body);
 
     if let Some(groups) = root.get("groups").and_then(|v| v.as_array()) {
         for group in groups {
@@ -292,6 +368,7 @@ pub fn apply_quota_summary_json(snap: &mut QuotaSnapshot, body: &serde_json::Val
                     .to_string();
                 let window = item
                     .get("window")
+                    .or_else(|| item.get("refreshWindowLabel"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
@@ -360,7 +437,7 @@ fn parse_banked_resets_array(items: &[serde_json::Value]) -> Vec<BankedReset> {
                 .get("ineligibleReason")
                 .or_else(|| item.get("ineligible_reason"))
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty() && *s != "INELIGIBLE_REASON_UNSPECIFIED")
+                .filter(|s| !s.is_empty() && !s.ends_with("_UNSPECIFIED"))
                 .map(str::to_string);
             let expire_time = item
                 .get("expireTime")
@@ -439,6 +516,13 @@ fn assign_bucket(snap: &mut QuotaSnapshot, bucket: QuotaBucket) {
         (true, true) => &mut snap.third_party_weekly,
     };
     *target = Some(bucket);
+}
+
+fn resolve_aicode_base() -> String {
+    std::env::var("AGYCTL_AICODE_BASE")
+        .unwrap_or_else(|_| DEFAULT_AICODE_BASE.to_string())
+        .trim_end_matches('/')
+        .to_string()
 }
 
 fn resolve_base(base_url: Option<&str>) -> String {

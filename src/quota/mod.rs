@@ -124,7 +124,30 @@ impl BankedReset {
         })
     }
 
-    /// True if this reset can be safely redeemed right now on `snapshot`:
+    /// True if Google currently marks this banked reset as claimable (`remaining_count > 0 && claimable`).
+    /// Used for explicit manual redemption in the dashboard/UI, where Google determines threshold eligibility.
+    pub fn is_claimable_now(&self) -> bool {
+        self.remaining_count > 0 && self.claimable
+    }
+
+    /// Plain-English explanation of why this banked reset cannot be applied yet.
+    pub fn ineligible_reason_label(&self) -> String {
+        if self.remaining_count == 0 {
+            return "Already spent".to_string();
+        }
+        match self.ineligible_reason.as_deref() {
+            Some(r) if r.to_ascii_uppercase().contains("USAGE_BELOW_THRESHOLD") => {
+                "Usage below threshold — available once more quota is used".to_string()
+            }
+            Some(r) if r.to_ascii_uppercase().contains("PLAN_MANAGER_ONLY") => {
+                "Plan manager only".to_string()
+            }
+            Some(r) if !r.trim().is_empty() => r.trim().replace('_', " ").to_ascii_lowercase(),
+            _ => "Not currently claimable".to_string(),
+        }
+    }
+
+    /// True if this reset can be safely auto-redeemed right now on `snapshot`:
     /// `remaining_count > 0`, marked `claimable`, and at least one targeted bucket is exhausted.
     pub fn is_eligible_for(&self, snapshot: &QuotaSnapshot) -> bool {
         if self.remaining_count == 0 || !self.claimable {
@@ -220,6 +243,56 @@ impl QuotaSnapshot {
             .filter(|r| r.is_eligible_for(self))
             .map(|r| r.remaining_count)
             .sum()
+    }
+
+    /// Count of banked resets currently marked claimable by Google (`remaining_count > 0 && claimable`).
+    pub fn claimable_banked_resets(&self) -> u32 {
+        self.banked_resets
+            .iter()
+            .filter(|r| r.is_claimable_now())
+            .map(|r| r.remaining_count)
+            .sum()
+    }
+
+    /// Select a banked reset that Google currently marks claimable for explicit manual redemption
+    /// (by explicit `reset_id`, or the soonest-expiring claimable reset).
+    pub fn select_claimable_reset(
+        &self,
+        explicit_reset_id: Option<&str>,
+    ) -> Result<&BankedReset, QuotaError> {
+        if let Some(id) = explicit_reset_id {
+            let found = self
+                .banked_resets
+                .iter()
+                .find(|r| r.reset_id == id)
+                .ok_or_else(|| {
+                    QuotaError::ResetIneligible(format!("banked reset `{id}` not found"))
+                })?;
+            if !found.is_claimable_now() {
+                return Err(QuotaError::ResetIneligible(format!(
+                    "banked reset `{id}` cannot be applied yet ({})",
+                    found.ineligible_reason_label()
+                )));
+            }
+            return Ok(found);
+        }
+
+        let mut claimable: Vec<&BankedReset> = self
+            .banked_resets
+            .iter()
+            .filter(|r| r.is_claimable_now())
+            .collect();
+        if claimable.is_empty() {
+            return Err(QuotaError::ResetIneligible(
+                "no banked reset is currently claimable on this account".to_string(),
+            ));
+        }
+        claimable.sort_by(|a, b| {
+            let ta = a.expire_time.unwrap_or(DateTime::<Utc>::MAX_UTC);
+            let tb = b.expire_time.unwrap_or(DateTime::<Utc>::MAX_UTC);
+            ta.cmp(&tb).then_with(|| a.reset_id.cmp(&b.reset_id))
+        });
+        Ok(claimable[0])
     }
 
     /// Select the qualifying banked reset closest to expiry (or an explicit `reset_id`).

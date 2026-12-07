@@ -340,3 +340,91 @@ fn banked_resets_enforce_exhaustion_soonest_expiry_and_separate_approval() {
     .unwrap();
     assert_eq!(ok.redeem_reset_id.as_deref(), Some("reset-sooner"));
 }
+
+#[test]
+fn aicode_summary_response_parses_dual_pools_and_manual_claimable_resets() {
+    let aicode_json = serde_json::json!({
+        "summary": {
+            "response": {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 0.43,
+                                "resetTime": "2026-12-12T21:51:29Z"
+                            },
+                            {
+                                "bucketId": "gemini-5h",
+                                "window": "5h",
+                                "remainingFraction": 0.65,
+                                "resetTime": "2026-12-07T08:51:29Z"
+                            }
+                        ]
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "bucketId": "3p-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 1.0
+                            },
+                            {
+                                "bucketId": "3p-5h",
+                                "window": "5h",
+                                "remainingFraction": 1.0
+                            }
+                        ]
+                    }
+                ],
+                "bankedResets": [
+                    {
+                        "resetId": "reset-ready",
+                        "displayLabel": "Gemini 5h reset",
+                        "bucketIds": ["gemini-5h"],
+                        "claimable": true,
+                        "ineligibleReason": "BANKED_QUOTA_RESET_INELIGIBLE_REASON_UNSPECIFIED",
+                        "expireTime": "2026-12-10T00:00:00Z",
+                        "remainingCount": 1
+                    },
+                    {
+                        "resetId": "reset-standby",
+                        "displayLabel": "Weekly reset",
+                        "bucketIds": ["gemini-weekly"],
+                        "claimable": false,
+                        "ineligibleReason": "USAGE_BELOW_THRESHOLD",
+                        "expireTime": "2026-12-20T00:00:00Z",
+                        "remainingCount": 2
+                    }
+                ]
+            }
+        }
+    });
+
+    let mut snap = QuotaSnapshot::default();
+    apply_quota_summary_json(&mut snap, &aicode_json);
+    assert_eq!(snap.gemini_weekly.as_ref().unwrap().remaining_pct(), 43);
+    assert_eq!(snap.gemini_5h.as_ref().unwrap().remaining_pct(), 65);
+    assert_eq!(
+        snap.third_party_weekly.as_ref().unwrap().remaining_pct(),
+        100
+    );
+    assert_eq!(snap.total_banked_resets(), 3);
+    assert_eq!(snap.claimable_banked_resets(), 1);
+    // Automatic recovery still requires exhaustion:
+    assert_eq!(snap.eligible_banked_resets(), 0);
+    assert!(snap.select_soonest_eligible_reset(None).is_err());
+    // Explicit manual claim honors Google's `claimable: true`:
+    let manual = snap.select_claimable_reset(None).unwrap();
+    assert_eq!(manual.reset_id, "reset-ready");
+    assert!(manual.ineligible_reason.is_none());
+    // Standby reset reports clear human-readable reason:
+    let err = snap
+        .select_claimable_reset(Some("reset-standby"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Usage below threshold"));
+}

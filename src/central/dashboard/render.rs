@@ -243,8 +243,12 @@ fn render_recommendation_hero(
     let total_resets: u32 = snap
         .accounts
         .iter()
-        .flat_map(|a| a.quota.banked_resets.iter())
-        .map(|r| r.remaining_count)
+        .map(|a| a.quota.total_banked_resets())
+        .sum();
+    let claimable_resets: u32 = snap
+        .accounts
+        .iter()
+        .map(|a| a.quota.claimable_banked_resets())
         .sum();
 
     let mut summary_parts = vec![format!("{ready} of {} accounts ready", snap.accounts.len())];
@@ -252,10 +256,20 @@ fn render_recommendation_hero(
         summary_parts.push(format!("{total_credits} AI credits"));
     }
     if total_resets > 0 {
-        summary_parts.push(format!(
-            "{total_resets} banked reset{}",
-            if total_resets == 1 { "" } else { "s" }
-        ));
+        let reset_summary = if claimable_resets > 0 {
+            format!(
+                "{total_resets} banked reset{} ({claimable_resets} ready)",
+                if total_resets == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "{total_resets} banked reset{}",
+                if total_resets == 1 { "" } else { "s" }
+            )
+        };
+        summary_parts.push(reset_summary);
+    } else {
+        summary_parts.push("0 banked resets".to_string());
     }
     if !snap.leases.is_empty() {
         summary_parts.push(format!(
@@ -436,12 +450,10 @@ fn render_attention_strip(
     for acc in snap.accounts {
         let is_owner = viewer.is_none_or(|u| u.eq_ignore_ascii_case(&acc.owner_user));
         if acc.quota.is_any_exhausted() {
-            let action = if is_owner
-                && let Ok(reset) = acc.quota.select_soonest_eligible_reset(None)
-            {
+            let action = if is_owner && let Ok(reset) = acc.quota.select_claimable_reset(None) {
                 let lbl = reset.display_label.as_deref().unwrap_or(&reset.reset_id);
                 format!(
-                    r#"<form method="post" action="/ui/accounts/reset"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="alias" value="{}"><input type="hidden" name="reset_id" value="{}"><button class="btn xs accent" type="submit">Claim Reset ({})</button></form>"#,
+                    r#"<form method="post" action="/ui/accounts/reset"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="alias" value="{}"><input type="hidden" name="reset_id" value="{}"><button class="btn xs accent" type="submit">Apply reset ({})</button></form>"#,
                     escape_html(ctx.csrf_token),
                     escape_html(&acc.alias),
                     escape_html(&reset.reset_id),
@@ -573,27 +585,27 @@ fn render_accounts_section(
             .banked_resets
             .iter()
             .any(|r| r.remaining_count > 0);
-        let eligible_reset = if !is_borrowed {
-            acc.quota.select_soonest_eligible_reset(None).ok()
+        let claimable_reset = if !is_borrowed {
+            acc.quota.select_claimable_reset(None).ok()
         } else {
             None
         };
 
-        let reset_btn = if let Some(reset) = eligible_reset {
+        let reset_btn = if let Some(reset) = claimable_reset {
             let lbl = reset.display_label.as_deref().unwrap_or(&reset.reset_id);
             format!(
                 r#"<details class="popover-menu">
-  <summary class="btn xs accent">Reset</summary>
+  <summary class="btn xs accent">Apply reset</summary>
   <div class="popover">
-    <div class="popover-head"><span>Claim banked reset?</span></div>
-    <p class="popover-copy">Redeems <strong>{}</strong> on <code>{}</code>.</p>
+    <div class="popover-head"><span>Apply banked reset?</span></div>
+    <p class="popover-copy">Redeems <strong>{}</strong> on <code>{}</code> and refreshes quota immediately.</p>
     <div class="inline-row">
       <button class="btn xs ghost" type="button" data-close-details>Cancel</button>
       <form method="post" action="/ui/accounts/reset">
         <input type="hidden" name="csrf" value="{}" />
         <input type="hidden" name="alias" value="{}" />
         <input type="hidden" name="reset_id" value="{}" />
-        <button class="btn xs accent" type="submit">Claim</button>
+        <button class="btn xs accent" type="submit">Apply reset</button>
       </form>
     </div>
   </div>
@@ -608,7 +620,7 @@ fn render_accounts_section(
             String::new()
         };
 
-        let manage = render_account_manage_popover(acc, ctx, is_borrowed);
+        let manage = render_account_manage_popover(acc, ctx, is_borrowed, now);
         let search_blob = format!(
             "{} {} {} {}",
             acc.alias,
@@ -704,7 +716,7 @@ fn render_accounts_section(
             <th scope="col">Account</th>
             <th scope="col"><span class="pool-dot gemini"></span> Gemini</th>
             <th scope="col"><span class="pool-dot third-party"></span> Claude / GPT</th>
-            <th scope="col">Credits</th>
+            <th scope="col">Resets / Credits</th>
             <th scope="col">State</th>
             <th scope="col" aria-label="Actions"></th>
           </tr>
@@ -770,11 +782,12 @@ fn render_credits_and_resets_cell(
     is_borrowed: bool,
     now: DateTime<Utc>,
 ) -> String {
-    let credits = acc
+    let credits_line = acc
         .quota
         .remaining_credits
-        .map(|c| format!(r#"<span>{c}</span>"#))
-        .unwrap_or_else(|| r#"<span class="meter-val none">—</span>"#.to_string());
+        .filter(|c| *c > 0)
+        .map(|c| format!(r#"<span class="status-detail">{c} credits</span>"#))
+        .unwrap_or_default();
 
     let active_resets: Vec<&BankedReset> = acc
         .quota
@@ -783,20 +796,23 @@ fn render_credits_and_resets_cell(
         .filter(|r| r.remaining_count > 0)
         .collect();
     if active_resets.is_empty() {
-        return format!(r#"<div class="status-col">{credits}</div>"#);
+        return format!(
+            r#"<div class="status-col"><span class="status-detail">0 resets</span>{credits_line}</div>"#
+        );
     }
 
     let total_count: u32 = active_resets.iter().map(|r| r.remaining_count).sum();
-    let eligible_count = active_resets
+    let claimable_count: u32 = active_resets
         .iter()
-        .filter(|r| r.is_eligible_for(&acc.quota))
-        .count();
+        .filter(|r| r.is_claimable_now())
+        .map(|r| r.remaining_count)
+        .sum();
 
     let mut items = String::new();
     for r in &active_resets {
         let label = r.display_label.as_deref().unwrap_or(&r.reset_id);
         let buckets = if r.bucket_ids.is_empty() {
-            "All buckets".to_string()
+            "All pools".to_string()
         } else {
             r.bucket_ids.join(", ")
         };
@@ -804,19 +820,24 @@ fn render_credits_and_resets_cell(
             .expire_time
             .map(|t| format!("Expires {}", format_until(t, now)))
             .unwrap_or_else(|| "No expiry".to_string());
-        let claim_btn = if !is_borrowed && r.is_eligible_for(&acc.quota) {
+        let action_html = if is_borrowed {
+            r#"<span class="offer-reason">Owner-only action</span>"#.to_string()
+        } else if r.is_claimable_now() {
             format!(
-                r#"<form method="post" action="/ui/accounts/reset"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="alias" value="{}"><input type="hidden" name="reset_id" value="{}"><button class="btn xs accent" type="submit">Claim now</button></form>"#,
+                r#"<form method="post" action="/ui/accounts/reset"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="alias" value="{}"><input type="hidden" name="reset_id" value="{}"><button class="btn xs accent" type="submit">Apply reset</button></form>"#,
                 escape_html(ctx.csrf_token),
                 escape_html(&acc.alias),
                 escape_html(&r.reset_id),
             )
         } else {
-            String::new()
+            format!(
+                r#"<span class="offer-reason">{}</span><button class="btn xs" type="button" disabled>Apply reset</button>"#,
+                escape_html(&r.ineligible_reason_label()),
+            )
         };
         let _ = write!(
             items,
-            r#"<li class="offer-item"><strong>{}</strong><span>{} · {} (×{})</span>{claim_btn}</li>"#,
+            r#"<li class="offer-item"><strong>{}</strong><span>{} · {} (×{})</span>{action_html}</li>"#,
             escape_html(label),
             escape_html(&buckets),
             escape_html(&exp),
@@ -824,19 +845,27 @@ fn render_credits_and_resets_cell(
         );
     }
 
-    let pill_cls = if eligible_count > 0 { "ok" } else { "idle" };
+    let (pill_cls, pill_text) = if claimable_count > 0 {
+        let txt = if claimable_count == total_count {
+            format!("{claimable_count} ready ▾")
+        } else {
+            format!("{total_count} ({claimable_count} ready) ▾")
+        };
+        ("ok", txt)
+    } else {
+        ("idle", format!("{total_count} banked ▾"))
+    };
     format!(
         r#"<div class="status-col">
-  {credits}
   <details class="popover-menu align-left">
-    <summary class="state {pill_cls}">{total_count} reset{} ▾</summary>
+    <summary class="state {pill_cls}">{pill_text}</summary>
     <div class="popover">
       <div class="popover-head"><span>Banked resets</span><span>{total_count}</span></div>
       <ul class="offer-list">{items}</ul>
     </div>
   </details>
-</div>"#,
-        if total_count == 1 { "" } else { "s" },
+  {credits_line}
+</div>"#
     )
 }
 
@@ -844,6 +873,7 @@ fn render_account_manage_popover(
     acc: &ServerAccountRecord,
     ctx: &DashboardContext<'_>,
     is_borrowed: bool,
+    now: DateTime<Utc>,
 ) -> String {
     let csrf = escape_html(ctx.csrf_token);
     let alias = escape_html(&acc.alias);
@@ -887,6 +917,55 @@ fn render_account_manage_popover(
         String::new()
     };
 
+    let resets_section = {
+        let active: Vec<&BankedReset> = acc
+            .quota
+            .banked_resets
+            .iter()
+            .filter(|r| r.remaining_count > 0)
+            .collect();
+        if active.is_empty() {
+            r#"<div class="popover-section">
+  <span class="popover-label">Banked resets</span>
+  <p class="popover-copy">No banked resets available on this account.</p>
+</div>"#
+                .to_string()
+        } else {
+            let mut list = String::new();
+            for r in active {
+                let lbl = r.display_label.as_deref().unwrap_or(&r.reset_id);
+                let exp = r
+                    .expire_time
+                    .map(|t| format!("Expires {}", format_until(t, now)))
+                    .unwrap_or_else(|| "No expiry".to_string());
+                let ctrl = if r.is_claimable_now() {
+                    format!(
+                        r#"<form method="post" action="/ui/accounts/reset"><input type="hidden" name="csrf" value="{csrf}" /><input type="hidden" name="alias" value="{alias}" /><input type="hidden" name="reset_id" value="{}" /><button class="btn xs accent" type="submit">Apply reset</button></form>"#,
+                        escape_html(&r.reset_id),
+                    )
+                } else {
+                    format!(
+                        r#"<span class="offer-reason">{}</span>"#,
+                        escape_html(&r.ineligible_reason_label()),
+                    )
+                };
+                let _ = write!(
+                    list,
+                    r#"<li class="offer-item"><strong>{}</strong><span>{} (×{})</span>{ctrl}</li>"#,
+                    escape_html(lbl),
+                    escape_html(&exp),
+                    r.remaining_count,
+                );
+            }
+            format!(
+                r#"<div class="popover-section">
+  <span class="popover-label">Banked resets</span>
+  <ul class="offer-list">{list}</ul>
+</div>"#
+            )
+        }
+    };
+
     format!(
         r#"<details class="popover-menu">
   <summary class="btn xs ghost">Manage</summary>
@@ -894,6 +973,7 @@ fn render_account_manage_popover(
     <div class="popover-head"><span>Manage</span><code>{alias}</code></div>
     {refresh_section}
     {renew_section}
+    {resets_section}
     <div class="popover-section">
       <span class="popover-label">Label</span>
       <form class="inline-form" method="post" action="/ui/accounts/label">

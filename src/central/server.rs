@@ -1119,7 +1119,7 @@ async fn ui_claim_reset(
         ));
     }
     let requested = (!form.reset_id.trim().is_empty()).then_some(form.reset_id.trim());
-    let chosen_reset = match account.quota.select_soonest_eligible_reset(requested) {
+    let chosen_reset = match account.quota.select_claimable_reset(requested) {
         Ok(r) => r.clone(),
         Err(e) => return Ok(redirect_error(&e.to_string())),
     };
@@ -1139,7 +1139,24 @@ async fn ui_claim_reset(
     )
     .await
     {
-        Ok(updated) => {
+        Ok(mut updated) => {
+            if let Ok(fresh) =
+                crate::quota::fetch::fetch_quota_direct(&http, &access_env.token.access_token, None)
+                    .await
+            {
+                updated = fresh;
+            } else {
+                if updated.plan_tier == PlanTier::Unknown {
+                    updated.plan_tier = account.plan_tier.clone();
+                }
+                if updated.cloudaicompanion_project.is_none() {
+                    updated.cloudaicompanion_project =
+                        account.quota.cloudaicompanion_project.clone();
+                }
+                if updated.remaining_credits.is_none() {
+                    updated.remaining_credits = account.quota.remaining_credits;
+                }
+            }
             let _ = st.store.update_account_quota(&account.id, updated).await;
             let _ = st
                 .store
@@ -1156,7 +1173,7 @@ async fn ui_claim_reset(
                 })
                 .await;
             Ok(redirect_notice(&format!(
-                "Claimed banked reset `{}` on `{}`.",
+                "Applied banked reset `{}` on `{}`.",
                 chosen_reset
                     .display_label
                     .as_deref()
