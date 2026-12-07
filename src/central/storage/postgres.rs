@@ -46,12 +46,15 @@ CREATE TABLE IF NOT EXISTS agyctl_accounts (
     quota_json JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
+    deleted_at TIMESTAMPTZ,
     UNIQUE(owner_user, alias)
 );
 
+ALTER TABLE agyctl_accounts ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+
 CREATE TABLE IF NOT EXISTS agyctl_loans (
     id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES agyctl_accounts(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL REFERENCES agyctl_accounts(id),
     alias TEXT NOT NULL,
     lender_user TEXT NOT NULL,
     borrower_user TEXT NOT NULL,
@@ -62,15 +65,18 @@ CREATE TABLE IF NOT EXISTS agyctl_loans (
 
 CREATE TABLE IF NOT EXISTS agyctl_soft_leases (
     id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES agyctl_accounts(id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL REFERENCES agyctl_accounts(id),
     alias TEXT NOT NULL,
     holder_user TEXT NOT NULL,
     holder_machine TEXT NOT NULL,
     lane_id TEXT NOT NULL,
     quota_group TEXT NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL
+    created_at TIMESTAMPTZ NOT NULL,
+    released_at TIMESTAMPTZ
 );
+
+ALTER TABLE agyctl_soft_leases ADD COLUMN IF NOT EXISTS released_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS agyctl_audit (
     id TEXT PRIMARY KEY,
@@ -396,15 +402,16 @@ impl CentralStore for PostgresStore {
             let c = self.client.lock().await;
             c.execute(
                 "INSERT INTO agyctl_accounts
-                 (id, owner_user, alias, label, identity_json, plan_tier, encrypted_envelope, quota_json, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8::jsonb, $9, $10)
+                 (id, owner_user, alias, label, identity_json, plan_tier, encrypted_envelope, quota_json, created_at, updated_at, deleted_at)
+                 VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8::jsonb, $9, $10, NULL)
                  ON CONFLICT (owner_user, alias) DO UPDATE SET
                    label = EXCLUDED.label,
                    identity_json = EXCLUDED.identity_json,
                    plan_tier = EXCLUDED.plan_tier,
                    encrypted_envelope = EXCLUDED.encrypted_envelope,
                    quota_json = EXCLUDED.quota_json,
-                   updated_at = EXCLUDED.updated_at",
+                   updated_at = EXCLUDED.updated_at,
+                   deleted_at = NULL",
                 &[
                     &record.id,
                     &record.owner_user,
@@ -436,11 +443,12 @@ impl CentralStore for PostgresStore {
                     "SELECT id, owner_user, alias, label, identity_json::text, plan_tier,
                             encrypted_envelope, quota_json::text, created_at, updated_at
                      FROM agyctl_accounts
-                     WHERE owner_user = $1
+                     WHERE deleted_at IS NULL
+                       AND (owner_user = $1
                         OR id IN (
                             SELECT account_id FROM agyctl_loans
                             WHERE borrower_user = $1 AND ended_at IS NULL AND expires_at > NOW()
-                        )
+                        ))
                      ORDER BY alias ASC",
                     &[&user],
                 )
@@ -457,7 +465,7 @@ impl CentralStore for PostgresStore {
                 .query(
                     "SELECT id, owner_user, alias, label, identity_json::text, plan_tier,
                             encrypted_envelope, quota_json::text, created_at, updated_at
-                     FROM agyctl_accounts ORDER BY alias ASC",
+                     FROM agyctl_accounts WHERE deleted_at IS NULL ORDER BY alias ASC",
                     &[],
                 )
                 .await
@@ -480,11 +488,12 @@ impl CentralStore for PostgresStore {
                     "SELECT id, owner_user, alias, label, identity_json::text, plan_tier,
                             encrypted_envelope, quota_json::text, created_at, updated_at
                      FROM agyctl_accounts
-                     WHERE (owner_user = $1 AND alias = $2)
+                     WHERE deleted_at IS NULL
+                       AND ((owner_user = $1 AND alias = $2)
                         OR id IN (
                             SELECT account_id FROM agyctl_loans
                             WHERE borrower_user = $1 AND alias = $2 AND ended_at IS NULL AND expires_at > NOW()
-                        )
+                        ))
                      LIMIT 1",
                     &[&owner, &alias],
                 )
@@ -505,7 +514,7 @@ impl CentralStore for PostgresStore {
                 .query_opt(
                     "SELECT id, owner_user, alias, label, identity_json::text, plan_tier,
                             encrypted_envelope, quota_json::text, created_at, updated_at
-                     FROM agyctl_accounts WHERE id = $1",
+                     FROM agyctl_accounts WHERE id = $1 AND deleted_at IS NULL",
                     &[&id],
                 )
                 .await
@@ -528,7 +537,7 @@ impl CentralStore for PostgresStore {
             let row = c
                 .query_opt(
                     "UPDATE agyctl_accounts SET alias = $1, updated_at = NOW()
-                     WHERE owner_user = $2 AND alias = $3
+                     WHERE owner_user = $2 AND alias = $3 AND deleted_at IS NULL
                      RETURNING id, owner_user, alias, label, identity_json::text, plan_tier,
                                encrypted_envelope, quota_json::text, created_at, updated_at",
                     &[&new, &owner, &old],
@@ -555,7 +564,7 @@ impl CentralStore for PostgresStore {
             let row = c
                 .query_opt(
                     "UPDATE agyctl_accounts SET label = $1, updated_at = NOW()
-                     WHERE owner_user = $2 AND alias = $3
+                     WHERE owner_user = $2 AND alias = $3 AND deleted_at IS NULL
                      RETURNING id, owner_user, alias, label, identity_json::text, plan_tier,
                                encrypted_envelope, quota_json::text, created_at, updated_at",
                     &[&label, &owner, &alias],
@@ -578,18 +587,34 @@ impl CentralStore for PostgresStore {
         let alias = alias.to_string();
         Box::pin(async move {
             let c = self.client.lock().await;
-            let n = c
-                .execute(
-                    "DELETE FROM agyctl_accounts WHERE owner_user = $1 AND alias = $2",
+            let row = c
+                .query_opt(
+                    "UPDATE agyctl_accounts
+                     SET deleted_at = NOW(), encrypted_envelope = '', updated_at = NOW()
+                     WHERE owner_user = $1 AND alias = $2 AND deleted_at IS NULL
+                     RETURNING id",
                     &[&owner, &alias],
                 )
                 .await
                 .map_err(map_pg_err)?;
-            if n == 0 {
+            let Some(row) = row else {
                 return Err(CentralError::NotFound(format!(
                     "account `{alias}` not found"
                 )));
-            }
+            };
+            let account_id: String = row.get(0);
+            let _ = c
+                .execute(
+                    "UPDATE agyctl_loans SET ended_at = NOW() WHERE account_id = $1 AND ended_at IS NULL",
+                    &[&account_id],
+                )
+                .await;
+            let _ = c
+                .execute(
+                    "UPDATE agyctl_soft_leases SET released_at = NOW() WHERE account_id = $1 AND released_at IS NULL",
+                    &[&account_id],
+                )
+                .await;
             Ok(())
         })
     }
@@ -605,7 +630,7 @@ impl CentralStore for PostgresStore {
                 serde_json::to_string(&quota).map_err(|e| CentralError::Storage(e.to_string()))?;
             let c = self.client.lock().await;
             c.execute(
-                "UPDATE agyctl_accounts SET quota_json = $1::jsonb, updated_at = NOW() WHERE id = $2",
+                "UPDATE agyctl_accounts SET quota_json = $1::jsonb, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL",
                 &[&quota_json, &id],
             )
             .await
@@ -723,16 +748,10 @@ impl CentralStore for PostgresStore {
             let group_str = serde_json::to_string(&lease.group)
                 .map_err(|e| CentralError::Storage(e.to_string()))?;
             let c = self.client.lock().await;
-            let _ = c
-                .execute(
-                    "DELETE FROM agyctl_soft_leases WHERE expires_at <= NOW()",
-                    &[],
-                )
-                .await;
             c.execute(
                 "INSERT INTO agyctl_soft_leases
-                 (id, account_id, alias, holder_user, holder_machine, lane_id, quota_group, expires_at, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                 (id, account_id, alias, holder_user, holder_machine, lane_id, quota_group, expires_at, created_at, released_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL)",
                 &[
                     &lease.id,
                     &lease.account_id,
@@ -757,7 +776,7 @@ impl CentralStore for PostgresStore {
             let rows = c
                 .query(
                     "SELECT id, account_id, alias, holder_user, holder_machine, lane_id, quota_group, expires_at, created_at
-                     FROM agyctl_soft_leases WHERE expires_at > NOW() ORDER BY created_at ASC",
+                     FROM agyctl_soft_leases WHERE released_at IS NULL AND expires_at > NOW() ORDER BY created_at ASC",
                     &[],
                 )
                 .await
@@ -787,9 +806,12 @@ impl CentralStore for PostgresStore {
         let id = lease_id.to_string();
         Box::pin(async move {
             let c = self.client.lock().await;
-            c.execute("DELETE FROM agyctl_soft_leases WHERE id = $1", &[&id])
-                .await
-                .map_err(map_pg_err)?;
+            c.execute(
+                "UPDATE agyctl_soft_leases SET released_at = NOW() WHERE id = $1 AND released_at IS NULL",
+                &[&id],
+            )
+            .await
+            .map_err(map_pg_err)?;
             Ok(())
         })
     }

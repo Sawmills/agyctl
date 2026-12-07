@@ -750,6 +750,17 @@ async fn delete_account(
 ) -> Result<StatusCode, CentralError> {
     let machine = authenticate(&st, &headers).await?;
     st.store.delete_account(&machine.owner_user, &alias).await?;
+    let _ = st
+        .store
+        .record_audit(AuditEvent {
+            id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now(),
+            actor: machine.owner_user,
+            action: "account.delete".to_string(),
+            target: alias,
+            detail: "soft-deleted account and ended active loans/leases".to_string(),
+        })
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
