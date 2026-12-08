@@ -24,25 +24,24 @@ const CLI_STYLES: Styles = Styles::styled()
 
 const ROOT_AFTER_HELP: &str = "\
 Quickstart & Common Workflows:
-  agyctl quickstart                         State-aware guide (import, add, migrate, resets, agents)
-  agyctl quickstart migrate                 How to import your live login or migrate to agyctl-central
+  agyctl quickstart                         State-aware guide (import, add, usage, launch, server, agents)
   agyctl save work                          Import your currently signed-in Antigravity login
-  agyctl login personal                     Add another Google account in an isolated login home
-  agyctl usage                              Show Gemini & 3P (Claude/GPT) quotas, credits, and resets
-  agyctl agy                                Launch agy on the least-loaded account with 429 recovery
-  agyctl agy --account work                 Pin one session via loopback relay (no keyring mutation)
-  agyctl doctor                             Diagnose agy CLI, keyring, relay CA, server, and ~/.gemini
+  agyctl login personal                     Add another Google account via unmodified `agy` in an isolated home
+  agyctl usage                              Show Gemini & 3P (Claude/GPT) quotas, credits, and banked resets
+  agyctl agy                                Launch unmodified `agy` on the least-loaded account
+  agyctl agy --account work                 Pin one session in an isolated exec home (no keyring mutation)
+  agyctl doctor                             Diagnose `agy` CLI, keyring, local profiles, server, and ~/.gemini
 
 For AI Agents & Automation:
   agyctl quickstart --json                  Offline machine-readable state, workflows & agent contract
   agyctl status --json | doctor --json      Structured schema_version=1 outputs (no table scraping)
-  agyctl exec --account <alias> -- <cmd>    Pin a child process via relay without mutating global auth
-  Pass --yes (-y) for resets and --allow-billing / --allow-overage / --allow-resets explicitly.";
+  agyctl exec --account <alias> -- <cmd>    Pin a child process in an isolated exec home without mutating global auth
+  Pass --allow-billing or --allow-overage explicitly when authorized.";
 
 #[derive(Parser)]
 #[command(
     name = "agyctl",
-    about = "Manage multiple Google Antigravity accounts (agy CLI, Antigravity 2.0 App, IDE extensions, and SDK)",
+    about = "Manage multiple Google Antigravity accounts via unmodified `agy` in isolated per-account homes",
     version,
     styles = CLI_STYLES,
     after_help = ROOT_AFTER_HELP
@@ -54,11 +53,11 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// State-aware interactive & agent-readable quickstart guide (import, add, migrate, usage, resets)
+    /// State-aware interactive & agent-readable quickstart guide (import, add, usage, launch, server, agents)
     #[command(
         visible_alias = "guide",
         alias = "howto",
-        after_help = "Examples:\n  agyctl quickstart                 Full guide tailored to your current machine state\n  agyctl quickstart migrate         Step-by-step account import & server migration\n  agyctl quickstart add             Add, label, rename, or remove accounts\n  agyctl quickstart agents          AI agent contract, JSON commands & safety rules\n  agyctl quickstart --json          Machine-readable quickstart & detected state (offline)"
+        after_help = "Examples:\n  agyctl quickstart                 Full guide tailored to your current machine state\n  agyctl quickstart migrate         Step-by-step account import & metadata sync\n  agyctl quickstart add             Add, label, rename, or remove accounts\n  agyctl quickstart agents          AI agent contract, JSON commands & safety rules\n  agyctl quickstart --json          Machine-readable quickstart & detected state (offline)"
     )]
     Quickstart {
         /// Optional topic filter (`migrate`, `add`, `usage`, `launch`, `server`, `agents`)
@@ -68,13 +67,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Launch `agy` with bucket-aware selection, relay pinning, and automatic 429 recovery
+    /// Launch unmodified `agy` with bucket-aware selection, isolated exec-home pinning, and automatic failover
     #[command(
-        after_help = "Examples:\n  agyctl agy                                    Auto-select least-loaded account for your model\n  agyctl agy --account work                     Pin one session via relay (does not switch keyring)\n  agyctl agy -- --model claude-sonnet-4-6       Select best 3P (Claude/GPT) account\n  agyctl agy --allow-resets                     Permit redeeming an eligible banked reset on 429"
+        after_help = "Examples:\n  agyctl agy                                    Auto-select least-loaded account for your model\n  agyctl agy --account work                     Pin one session in an isolated exec home (no keyring swap)\n  agyctl agy -- --model claude-sonnet-4-6       Select best 3P (Claude/GPT) account"
     )]
     Agy {
-        /// Pin this launch to one account via loopback relay without switching global keyring
-        #[arg(long, conflicts_with = "allow_resets")]
+        /// Pin this launch to one local account in `~/.agyctl/exec-homes/<alias>` without switching global keyring
+        #[arg(long)]
         account: Option<String>,
         /// Prompt sent when resuming an interrupted session after automatic failover
         #[arg(long, default_value = commands::agy::DEFAULT_RECOVERY_PROMPT)]
@@ -85,9 +84,6 @@ enum Commands {
         /// Authorize Google One AI Premium credit overages (`useG1Credits: true`)
         #[arg(long)]
         allow_overage: bool,
-        /// Authorize redeeming a banked quota reset during auto-selection or failover
-        #[arg(long)]
-        allow_resets: bool,
         /// Maximum automatic failover retries per launch
         #[arg(long, default_value_t = 3)]
         max_recoveries: usize,
@@ -122,7 +118,7 @@ enum Commands {
     },
     /// Switch active Antigravity account (offline keyring swap) or show switch history
     Use {
-        /// Account alias to activate (omit to auto-select least-loaded)
+        /// Account alias to activate (omit to auto-select least-loaded local profile)
         #[arg(conflicts_with = "history")]
         alias: Option<String>,
         /// Print recent active-account switch history
@@ -137,9 +133,6 @@ enum Commands {
         /// Allow AI credit overage accounts during auto-selection
         #[arg(long)]
         allow_overage: bool,
-        /// Allow redeeming a banked quota reset when auto-selecting and all windows are exhausted
-        #[arg(long)]
-        allow_resets: bool,
     },
     /// Show live dual-group usage bars (`Gemini` + `3P` 5h/weekly), credits, and banked resets
     Usage {
@@ -163,55 +156,37 @@ enum Commands {
         )]
         watch: Option<u64>,
     },
-    /// List banked quota resets across all accounts, redeem one, or claim soon-expiring resets
+    /// List banked quota resets across all accounts via unmodified `agy usage --json`
     Resets {
-        /// Redeem one eligible banked reset for an exhausted account
-        #[arg(long, conflicts_with = "claim")]
-        redeem: Option<String>,
-        /// Claim banked resets lapsing soon on exhausted accounts
-        #[arg(long)]
-        claim: bool,
-        /// Horizon in days for `--claim` (default: 3)
-        #[arg(long, default_value_t = 3, requires = "claim")]
-        within_days: i64,
-        /// Redeem without interactive confirmation (required in non-interactive shells)
-        #[arg(long, short = 'y')]
-        yes: bool,
         /// Print versioned JSON
         #[arg(long)]
         json: bool,
     },
-    /// Redeem the soonest-expiring qualifying banked quota reset on an exhausted account
+    /// Open unmodified `agy` for an account so you can apply a banked reset inside `/usage`
     Reset {
-        /// Account alias to redeem for (defaults to active account)
+        /// Account alias to open (defaults to active account)
         alias: Option<String>,
-        /// Specific banked reset ID (defaults to soonest-expiring eligible reset)
-        #[arg(long)]
-        reset_id: Option<String>,
-        /// Redeem without interactive confirmation
-        #[arg(long, short = 'y')]
-        yes: bool,
     },
-    /// Interactive fuzzy picker to switch accounts
+    /// Interactive fuzzy picker to switch local accounts
     Switch,
-    /// Show active Antigravity account, mode, app-auth state, and token lifetime
+    /// Show active Antigravity account, mode, and token lifetime
     Whoami {
         #[arg(long)]
         json: bool,
     },
-    /// Diagnose agy CLI, OS keyring, relay CA, account server, app-auth, and ~/.gemini state
+    /// Diagnose `agy` CLI, OS keyring, local profiles, coordination server, and ~/.gemini state
     Doctor {
         #[arg(long)]
         json: bool,
     },
-    /// List saved local, server, and borrowed accounts
+    /// List saved local and remote-synced accounts
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Sign into a Google Antigravity account in an isolated login home
+    /// Sign into a Google Antigravity account via unmodified `agy` in an isolated login home
     #[command(
-        after_help = "Examples:\n  agyctl login personal                       Sign in via isolated home (never touches live keyring)\n  agyctl login personal --label \"AI Ultra\"    Attach a display label\n  agyctl login --local personal               Save locally even when connected to agyctl-central"
+        after_help = "Examples:\n  agyctl login personal                       Sign in via isolated home (never touches live keyring)\n  agyctl login personal --label \"AI Ultra\"    Attach a display label\n  agyctl login --local personal               Skip pushing metadata to agyctl-central"
     )]
     Login {
         alias: String,
@@ -219,7 +194,7 @@ enum Commands {
         label: Option<String>,
         #[arg(long)]
         allow_adopt: bool,
-        /// Save locally even when connected to agyctl-central
+        /// Skip pushing metadata to `agyctl-central` even if connected
         #[arg(long)]
         local: bool,
     },
@@ -239,14 +214,14 @@ enum Commands {
     Rename { old: String, new: String },
     /// Set or clear a display label on an account
     Label { alias: String, text: Option<String> },
-    /// Remove a saved profile or server account
+    /// Remove a saved profile (and its synced metadata if connected)
     Remove { alias: String },
     /// Show Google One AI Premium credit balances and overage policy
     Credits {
         #[arg(long)]
         json: bool,
     },
-    /// Summarize per-account requests, 429s, quota exhaustions, and 503 overloads
+    /// Summarize recent 429s and 503 overloads from local `agy` CLI logs
     Rate {
         #[arg(long)]
         json: bool,
@@ -265,12 +240,7 @@ enum Commands {
         #[arg(long, requires = "install")]
         stack_with_default: bool,
     },
-    /// Manage the loopback HTTPS_PROXY + AGY_CA_CERT relay
-    Relay {
-        #[command(subcommand)]
-        action: crate::relay::cli::RelayAction,
-    },
-    /// Run any command (CLI, Python SDK script, tool) pinned to one account via relay
+    /// Run any command (CLI, Python SDK script, tool) pinned to one local account in an isolated exec home
     Exec {
         #[arg(long)]
         account: String,
@@ -279,7 +249,7 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<String>,
     },
-    /// Start `agy acp` pinned to an explicit or least-loaded account for IDEs
+    /// Start unmodified `agy acp` pinned to an explicit or least-loaded local account for IDEs
     Acp {
         #[arg(long)]
         account: Option<String>,
@@ -299,7 +269,7 @@ enum Commands {
         action: SyncAction,
     },
     #[cfg(feature = "central")]
-    /// Connect this machine to `agyctl-central` with company SSO
+    /// Connect this machine to `agyctl-central` with SSO (metadata & soft leases only)
     Connect {
         #[arg(long)]
         server: String,
@@ -315,20 +285,18 @@ enum Commands {
         forget: bool,
     },
     #[cfg(feature = "central")]
-    /// Migrate saved local profile(s) to `agyctl-central` (use `agyctl save` to import live login first)
+    /// Push local quota metadata to `agyctl-central` (OAuth tokens always stay local)
     #[command(
-        after_help = "Examples:\n  agyctl save work                            First: import your current live login locally\n  agyctl connect --server https://YOUR-SERVER Connect this machine to agyctl-central\n  agyctl migrate work                         Upload one saved profile (`work`) to the server\n  agyctl migrate --all                        Upload all saved local profiles to the server\n  agyctl migrate --all --remove-local         Upload all and remove local refresh tokens"
+        alias = "migrate",
+        after_help = "Examples:\n  agyctl push --all                           Sync quota metadata for all local profiles\n  agyctl push work                            Sync quota metadata for `work` only"
     )]
-    Migrate {
-        /// Optional single local profile alias to migrate (or pass `--all`)
+    Push {
+        /// Optional single local profile alias to sync (or pass `--all`)
         #[arg(conflicts_with = "all")]
         alias: Option<String>,
-        /// Migrate every saved local profile to `agyctl-central`
+        /// Sync metadata for every saved local profile
         #[arg(long)]
         all: bool,
-        /// Remove local copies after the server verifies the upload
-        #[arg(long)]
-        remove_local: bool,
     },
     #[cfg(feature = "central")]
     /// List or revoke enrolled machines on `agyctl-central`
@@ -340,22 +308,17 @@ enum Commands {
         json: bool,
     },
     #[cfg(feature = "central")]
-    /// Lend a server account to a teammate or audit active loans
-    Loans {
-        #[command(subcommand)]
-        action: commands::central::LoansAction,
+    /// Show recent metadata sync, enrollment, and lease activity on `agyctl-central`
+    Audit {
+        /// Print versioned JSON (`schema_version: 1`)
+        #[arg(long)]
+        json: bool,
     },
     #[cfg(feature = "central")]
     /// Acquire/release soft account leases for `/swarm` and parallel lanes
     Lease {
         #[command(subcommand)]
         action: commands::central::LeaseAction,
-    },
-    #[cfg(feature = "central")]
-    /// Pin Antigravity 2.0 App & IDE extensions to a server account (short-lived tokens)
-    AppAuth {
-        #[command(subcommand)]
-        action: commands::central::AppAuthAction,
     },
     /// Generate shell completions (zsh, bash, fish)
     Completions { shell: Shell },
@@ -405,7 +368,6 @@ pub async fn run() -> Result<i32> {
             recovery_prompt,
             allow_billing,
             allow_overage,
-            allow_resets,
             max_recoveries,
             args,
         } => {
@@ -416,7 +378,6 @@ pub async fn run() -> Result<i32> {
                     recovery_prompt,
                     allow_billing,
                     allow_overage,
-                    allow_resets,
                     max_recoveries,
                     args,
                 },
@@ -454,7 +415,6 @@ pub async fn run() -> Result<i32> {
             json,
             allow_billing,
             allow_overage,
-            allow_resets,
         } => {
             commands::profiles::run_use(
                 &paths,
@@ -463,7 +423,6 @@ pub async fn run() -> Result<i32> {
                 json,
                 allow_billing,
                 allow_overage,
-                allow_resets,
             )
             .await?;
         }
@@ -475,22 +434,11 @@ pub async fn run() -> Result<i32> {
         } => {
             commands::resets::run_usage(&paths, account.as_deref(), all, json, watch).await?;
         }
-        Commands::Resets {
-            redeem,
-            claim,
-            within_days,
-            yes,
-            json,
-        } => {
-            commands::resets::run_resets(&paths, redeem.as_deref(), claim, within_days, yes, json)
-                .await?;
+        Commands::Resets { json } => {
+            commands::resets::run_resets(&paths, json).await?;
         }
-        Commands::Reset {
-            alias,
-            reset_id,
-            yes,
-        } => {
-            commands::resets::run_reset(&paths, alias.as_deref(), reset_id.as_deref(), yes).await?;
+        Commands::Reset { alias } => {
+            commands::resets::run_reset(&paths, alias.as_deref()).await?;
         }
         Commands::Switch => commands::profiles::run_switch(&paths).await?,
         Commands::Whoami { json } => commands::profiles::run_whoami(&paths, json)?,
@@ -540,7 +488,6 @@ pub async fn run() -> Result<i32> {
                 println!("{}", statusline::format_prompt_line(&cache, Utc::now()));
             }
         }
-        Commands::Relay { action } => crate::relay::cli::run(&paths, action).await?,
         Commands::Exec {
             account,
             allow_billing,
@@ -574,23 +521,17 @@ pub async fn run() -> Result<i32> {
         #[cfg(feature = "central")]
         Commands::Disconnect { forget } => commands::central::run_disconnect(&paths, forget)?,
         #[cfg(feature = "central")]
-        Commands::Migrate {
-            alias,
-            all,
-            remove_local,
-        } => {
-            commands::central::run_migrate(&paths, alias.as_deref(), all, remove_local).await?;
+        Commands::Push { alias, all } => {
+            commands::central::run_push(&paths, alias.as_deref(), all).await?;
         }
         #[cfg(feature = "central")]
         Commands::Devices { revoke, json } => {
             commands::central::run_devices(&paths, revoke, json).await?
         }
         #[cfg(feature = "central")]
-        Commands::Loans { action } => commands::central::run_loans(&paths, action).await?,
+        Commands::Audit { json } => commands::central::run_audit(&paths, json).await?,
         #[cfg(feature = "central")]
         Commands::Lease { action } => commands::central::run_lease(&paths, action).await?,
-        #[cfg(feature = "central")]
-        Commands::AppAuth { action } => commands::central::run_app_auth(&paths, action).await?,
         Commands::Completions { shell } => commands::profiles::run_completions(shell),
         Commands::CompleteAliases => commands::profiles::run_complete_aliases(&paths),
     }

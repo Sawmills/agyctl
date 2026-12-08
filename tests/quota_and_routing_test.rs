@@ -42,7 +42,8 @@ fn candidate(
         alias: alias.to_string(),
         label: None,
         email: Some(format!("{alias}@example.com")),
-        source: ActiveSource::Server,
+        source: ActiveSource::Local,
+        reported_by_machine: None,
         auth_method: auth,
         plan_tier: tier.clone(),
         snapshot: QuotaSnapshot {
@@ -58,7 +59,6 @@ fn candidate(
             error: None,
         },
         active_leases: leases,
-        is_borrowed: false,
     }
 }
 

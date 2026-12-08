@@ -118,7 +118,6 @@ pub struct ActivePointer {
 pub enum ActiveSource {
     Local,
     Server,
-    Borrowed,
 }
 
 /// Append-only history record in `~/.agyctl/switch-history.jsonl`.

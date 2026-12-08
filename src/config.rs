@@ -17,9 +17,6 @@ pub const GEMINI_HOME_ENV: &str = "AGYCTL_GEMINI_HOME";
 /// Environment variable exported to pinned child processes so recovery excludes that alias.
 pub const PINNED_ALIAS_ENV: &str = "AGYCTL_PINNED_ALIAS";
 
-/// Environment variable pointing to the local `agyctl` relay CA certificate.
-pub const AGY_CA_CERT_ENV: &str = "AGY_CA_CERT";
-
 /// Resolved `agyctl` and Antigravity directory layout.
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -68,14 +65,6 @@ impl AppPaths {
         self.agyctl_dir.join("exec-homes")
     }
 
-    pub fn ca_dir(&self) -> PathBuf {
-        self.agyctl_dir.join("ca")
-    }
-
-    pub fn relay_dir(&self) -> PathBuf {
-        self.agyctl_dir.join("relay")
-    }
-
     pub fn active_file(&self) -> PathBuf {
         self.agyctl_dir.join("active.json")
     }
@@ -90,10 +79,6 @@ impl AppPaths {
 
     pub fn connection_file(&self) -> PathBuf {
         self.agyctl_dir.join("connection.json")
-    }
-
-    pub fn app_auth_file(&self) -> PathBuf {
-        self.agyctl_dir.join("app-auth.json")
     }
 
     pub fn store_lock_file(&self) -> PathBuf {

@@ -1,6 +1,6 @@
 //! In-memory (with optional atomic JSON snapshot) `CentralStore` for local dev & tests.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::RwLock;
 
@@ -8,25 +8,24 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::central::storage::{
-    AuditEvent, BoxFuture, CentralStore, EnrollmentChallenge, LoanRecord, MachineRecord,
-    ServerAccountRecord, SoftLeaseRecord,
+    AuditEvent, BoxFuture, CentralStore, EnrollmentChallenge, MachineRecord, ServerAccountRecord,
+    SoftLeaseRecord,
 };
 use crate::config::{atomic_write_private, read_unpoisoned, write_unpoisoned};
 use crate::error::CentralError;
+use crate::quota::QuotaSnapshot;
 
 #[derive(Default, Serialize, Deserialize)]
 struct SnapshotState {
     accounts: HashMap<String, ServerAccountRecord>,
     machines: HashMap<String, MachineRecord>,
     enrollments: HashMap<String, EnrollmentChallenge>,
-    loans: HashMap<String, LoanRecord>,
     leases: HashMap<String, SoftLeaseRecord>,
     audits: Vec<AuditEvent>,
 }
 
 pub struct MemoryStore {
     state: RwLock<SnapshotState>,
-    refresh_locks: RwLock<HashSet<String>>,
     snapshot_path: Option<PathBuf>,
 }
 
@@ -34,7 +33,6 @@ impl MemoryStore {
     pub fn in_memory() -> Self {
         Self {
             state: RwLock::new(SnapshotState::default()),
-            refresh_locks: RwLock::new(HashSet::new()),
             snapshot_path: None,
         }
     }
@@ -50,7 +48,6 @@ impl MemoryStore {
         };
         Ok(Self {
             state: RwLock::new(state),
-            refresh_locks: RwLock::new(HashSet::new()),
             snapshot_path: Some(path),
         })
     }
@@ -198,6 +195,18 @@ impl CentralStore for MemoryStore {
     ) -> BoxFuture<'_, Result<ServerAccountRecord, CentralError>> {
         Box::pin(async move {
             let mut st = write_unpoisoned(&self.state);
+            if let Some(existing_id) = st
+                .accounts
+                .values()
+                .find(|a| a.owner_user == record.owner_user && a.alias == record.alias)
+                .map(|a| a.id.clone())
+            {
+                let mut merged = record;
+                merged.id = existing_id.clone();
+                st.accounts.insert(existing_id, merged.clone());
+                self.persist_unlocked(&st)?;
+                return Ok(merged);
+            }
             st.accounts.insert(record.id.clone(), record.clone());
             self.persist_unlocked(&st)?;
             Ok(record)
@@ -211,28 +220,12 @@ impl CentralStore for MemoryStore {
         let user = user.to_string();
         Box::pin(async move {
             let st = read_unpoisoned(&self.state);
-            let now = Utc::now();
-            let borrowed_ids: HashSet<&str> = st
-                .loans
-                .values()
-                .filter(|l| l.borrower_user == user && l.ended_at.is_none() && l.expires_at > now)
-                .map(|l| l.account_id.as_str())
-                .collect();
             let mut list: Vec<ServerAccountRecord> = st
                 .accounts
                 .values()
-                .filter(|a| a.owner_user == user || borrowed_ids.contains(a.id.as_str()))
+                .filter(|a| a.owner_user == user)
                 .cloned()
                 .collect();
-            list.sort_by(|a, b| a.alias.cmp(&b.alias));
-            Ok(list)
-        })
-    }
-
-    fn list_all_accounts(&self) -> BoxFuture<'_, Result<Vec<ServerAccountRecord>, CentralError>> {
-        Box::pin(async move {
-            let st = read_unpoisoned(&self.state);
-            let mut list: Vec<ServerAccountRecord> = st.accounts.values().cloned().collect();
             list.sort_by(|a, b| a.alias.cmp(&b.alias));
             Ok(list)
         })
@@ -247,25 +240,11 @@ impl CentralStore for MemoryStore {
         let alias = alias.to_string();
         Box::pin(async move {
             let st = read_unpoisoned(&self.state);
-            let now = Utc::now();
-            // Direct owner match first.
-            if let Some(acc) = st
+            Ok(st
                 .accounts
                 .values()
                 .find(|a| a.owner_user == owner && a.alias == alias)
-            {
-                return Ok(Some(acc.clone()));
-            }
-            // Active borrowed loan match second.
-            if let Some(loan) = st.loans.values().find(|l| {
-                l.borrower_user == owner
-                    && l.alias == alias
-                    && l.ended_at.is_none()
-                    && l.expires_at > now
-            }) {
-                return Ok(st.accounts.get(&loan.account_id).cloned());
-            }
-            Ok(None)
+                .cloned())
         })
     }
 
@@ -300,11 +279,13 @@ impl CentralStore for MemoryStore {
                     "alias `{new}` already exists"
                 )));
             }
-            let acc = st
+            let Some(acc) = st
                 .accounts
                 .values_mut()
                 .find(|a| a.owner_user == owner && a.alias == old)
-                .ok_or_else(|| CentralError::NotFound(format!("account `{old}` not found")))?;
+            else {
+                return Err(CentralError::NotFound(format!("account `{old}` not found")));
+            };
             acc.alias = new;
             acc.updated_at = Utc::now();
             let cloned = acc.clone();
@@ -323,11 +304,15 @@ impl CentralStore for MemoryStore {
         let alias = alias.to_string();
         Box::pin(async move {
             let mut st = write_unpoisoned(&self.state);
-            let acc = st
+            let Some(acc) = st
                 .accounts
                 .values_mut()
                 .find(|a| a.owner_user == owner && a.alias == alias)
-                .ok_or_else(|| CentralError::NotFound(format!("account `{alias}` not found")))?;
+            else {
+                return Err(CentralError::NotFound(format!(
+                    "account `{alias}` not found"
+                )));
+            };
             acc.label = label;
             acc.updated_at = Utc::now();
             let cloned = acc.clone();
@@ -345,13 +330,18 @@ impl CentralStore for MemoryStore {
         let alias = alias.to_string();
         Box::pin(async move {
             let mut st = write_unpoisoned(&self.state);
-            let id = st
+            let Some(id) = st
                 .accounts
                 .values()
                 .find(|a| a.owner_user == owner && a.alias == alias)
                 .map(|a| a.id.clone())
-                .ok_or_else(|| CentralError::NotFound(format!("account `{alias}` not found")))?;
+            else {
+                return Err(CentralError::NotFound(format!(
+                    "account `{alias}` not found"
+                )));
+            };
             st.accounts.remove(&id);
+            st.leases.retain(|_, l| l.account_id != id);
             self.persist_unlocked(&st)
         })
     }
@@ -359,84 +349,17 @@ impl CentralStore for MemoryStore {
     fn update_account_quota(
         &self,
         account_id: &str,
-        quota: crate::quota::QuotaSnapshot,
+        quota: QuotaSnapshot,
     ) -> BoxFuture<'_, Result<(), CentralError>> {
         let id = account_id.to_string();
         Box::pin(async move {
             let mut st = write_unpoisoned(&self.state);
             if let Some(acc) = st.accounts.get_mut(&id) {
-                if quota.plan_tier != crate::store::PlanTier::Unknown {
-                    acc.plan_tier = quota.plan_tier.clone();
-                }
                 acc.quota = quota;
                 acc.updated_at = Utc::now();
                 self.persist_unlocked(&st)?;
             }
             Ok(())
-        })
-    }
-
-    fn try_acquire_refresh_lease(
-        &self,
-        account_id: &str,
-    ) -> BoxFuture<'_, Result<bool, CentralError>> {
-        let id = account_id.to_string();
-        Box::pin(async move {
-            let mut locks = write_unpoisoned(&self.refresh_locks);
-            Ok(locks.insert(id))
-        })
-    }
-
-    fn release_refresh_lease(&self, account_id: &str) -> BoxFuture<'_, Result<(), CentralError>> {
-        let id = account_id.to_string();
-        Box::pin(async move {
-            let mut locks = write_unpoisoned(&self.refresh_locks);
-            locks.remove(&id);
-            Ok(())
-        })
-    }
-
-    fn create_loan(&self, loan: LoanRecord) -> BoxFuture<'_, Result<LoanRecord, CentralError>> {
-        Box::pin(async move {
-            let mut st = write_unpoisoned(&self.state);
-            st.loans.insert(loan.id.clone(), loan.clone());
-            self.persist_unlocked(&st)?;
-            Ok(loan)
-        })
-    }
-
-    fn list_loans_for_user(
-        &self,
-        user: &str,
-    ) -> BoxFuture<'_, Result<Vec<LoanRecord>, CentralError>> {
-        let user = user.to_string();
-        Box::pin(async move {
-            let st = read_unpoisoned(&self.state);
-            let mut list: Vec<LoanRecord> = st
-                .loans
-                .values()
-                .filter(|l| l.lender_user == user || l.borrower_user == user)
-                .cloned()
-                .collect();
-            list.sort_by_key(|a| std::cmp::Reverse(a.created_at));
-            Ok(list)
-        })
-    }
-
-    fn end_loan(&self, actor: &str, loan_id: &str) -> BoxFuture<'_, Result<(), CentralError>> {
-        let actor = actor.to_string();
-        let id = loan_id.to_string();
-        Box::pin(async move {
-            let mut st = write_unpoisoned(&self.state);
-            let loan = st
-                .loans
-                .get_mut(&id)
-                .ok_or_else(|| CentralError::NotFound(format!("loan `{id}` not found")))?;
-            if loan.lender_user != actor && loan.borrower_user != actor {
-                return Err(CentralError::Forbidden("not party to loan".to_string()));
-            }
-            loan.ended_at = Some(Utc::now());
-            self.persist_unlocked(&st)
         })
     }
 
@@ -446,22 +369,24 @@ impl CentralStore for MemoryStore {
     ) -> BoxFuture<'_, Result<SoftLeaseRecord, CentralError>> {
         Box::pin(async move {
             let mut st = write_unpoisoned(&self.state);
-            let now = Utc::now();
-            st.leases.retain(|_, l| l.expires_at > now);
             st.leases.insert(lease.id.clone(), lease.clone());
             self.persist_unlocked(&st)?;
             Ok(lease)
         })
     }
 
-    fn list_active_leases(&self) -> BoxFuture<'_, Result<Vec<SoftLeaseRecord>, CentralError>> {
+    fn list_active_leases_for_user(
+        &self,
+        user: &str,
+    ) -> BoxFuture<'_, Result<Vec<SoftLeaseRecord>, CentralError>> {
+        let user = user.to_string();
         Box::pin(async move {
             let st = read_unpoisoned(&self.state);
             let now = Utc::now();
             let mut list: Vec<SoftLeaseRecord> = st
                 .leases
                 .values()
-                .filter(|l| l.expires_at > now)
+                .filter(|l| l.holder_user == user && l.expires_at > now)
                 .cloned()
                 .collect();
             list.sort_by_key(|a| a.created_at);
@@ -469,10 +394,20 @@ impl CentralStore for MemoryStore {
         })
     }
 
-    fn release_soft_lease(&self, lease_id: &str) -> BoxFuture<'_, Result<(), CentralError>> {
+    fn release_soft_lease(
+        &self,
+        actor: &str,
+        lease_id: &str,
+    ) -> BoxFuture<'_, Result<(), CentralError>> {
+        let actor = actor.to_string();
         let id = lease_id.to_string();
         Box::pin(async move {
             let mut st = write_unpoisoned(&self.state);
+            if let Some(lease) = st.leases.get(&id)
+                && lease.holder_user != actor
+            {
+                return Err(CentralError::Forbidden("not lease owner".to_string()));
+            }
             st.leases.remove(&id);
             self.persist_unlocked(&st)
         })
@@ -498,14 +433,14 @@ impl CentralStore for MemoryStore {
         let actor = actor.to_string();
         Box::pin(async move {
             let st = read_unpoisoned(&self.state);
-            let list: Vec<AuditEvent> = st
+            let mut list: Vec<AuditEvent> = st
                 .audits
                 .iter()
-                .rev()
-                .filter(|e| e.actor == actor || e.target.contains(&actor))
-                .take(limit)
+                .filter(|e| e.actor == actor)
                 .cloned()
                 .collect();
+            list.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+            list.truncate(limit);
             Ok(list)
         })
     }

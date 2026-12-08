@@ -1,31 +1,29 @@
 //! `agyctl resets`, `agyctl reset`, and `agyctl usage` commands.
 //!
-//! - `agyctl usage`: Live dual-group usage bars (Gemini + 3P 5h/weekly), reset countdowns,
-//!   AI credits, and banked resets for the active account, one `--account`, or `--all`.
-//! - `agyctl resets`: List banked quota resets across all accounts, redeem for one alias
-//!   (`--redeem`), or claim soon-expiring resets on exhausted accounts (`--claim --within-days N`).
-//! - `agyctl reset [alias]`: Redeem the soonest-expiring eligible banked reset (or `--reset-id`)
-//!   with explicit confirmation (or `-y/--yes` in non-interactive shells) and idempotency keys.
+//! All live quota observations come strictly from unmodified `agy` (`agy usage --json` and
+//! `agy -p /credits --output-format json`). Banked reset redemption opens unmodified `agy`
+//! inside the account's isolated exec home so the user can claim the reset in `/usage`.
 
-use std::io::IsTerminal;
+use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use comfy_table::{Cell, ContentArrangement, Table, presets::UTF8_FULL};
-use uuid::Uuid;
 
 use crate::ansi;
 use crate::auth::keyring::{KeyringBackend, SystemKeyring};
 use crate::commands::load_all_candidates;
-use crate::config::AppPaths;
-use crate::quota::fetch::{claim_banked_quota_reset, fetch_active_via_agy_cli, fetch_quota_direct};
+use crate::config::{AppPaths, PINNED_ALIAS_ENV};
+use crate::isolated_home::{capture_rotated_token, provision_exec_home};
+use crate::quota::QuotaBucket;
+use crate::quota::fetch::fetch_active_via_agy_cli;
 use crate::quota::pace::format_reset_countdown;
 use crate::quota::status_json::SCHEMA_VERSION;
-use crate::quota::{BankedReset, QuotaBucket, QuotaSnapshot};
-use crate::store::{ActiveSource, PlanTier, ProfileStore};
+use crate::store::ProfileStore;
 
-/// Render live dual-group usage (`Gemini` + `3P` 5h/weekly), AI credits, and banked resets.
+/// Render live dual-group usage (`Gemini` + `3P` 5h/weekly), AI credits, and banked resets
+/// strictly via unmodified `agy usage --json`.
 pub async fn run_usage(
     paths: &AppPaths,
     account: Option<&str>,
@@ -80,8 +78,6 @@ async fn render_usage_once(
             .with_context(|| format!("account `{alias}` not found"))?;
         (found.alias, found.email, found.plan_tier, found.snapshot)
     } else {
-        // Active account: try direct API + official `agy usage --json` so it works out of the box
-        // even before any profile is saved!
         let keyring = SystemKeyring::new(&paths.gemini_dir);
         let store = ProfileStore::new(paths.clone());
         let ptr_alias = store.read_active_pointer().ok().flatten().map(|p| p.alias);
@@ -97,39 +93,9 @@ async fn render_usage_once(
             .or_else(|| email.clone())
             .unwrap_or_else(|| "active".to_string());
 
-        let mut merged = fetch_active_via_agy_cli().unwrap_or_default();
-        if let Some(env) = &live
-            && !env.token.access_token.is_empty()
-            && let Ok(direct) =
-                fetch_quota_direct(&reqwest::Client::new(), &env.token.access_token, None).await
-        {
-            if merged.plan_tier == PlanTier::Unknown {
-                merged.plan_tier = direct.plan_tier;
-            }
-            if merged.banked_resets.is_empty() {
-                merged.banked_resets = direct.banked_resets;
-            }
-            if merged.remaining_credits.is_none() {
-                merged.remaining_credits = direct.remaining_credits;
-            }
-            if merged.cloudaicompanion_project.is_none() {
-                merged.cloudaicompanion_project = direct.cloudaicompanion_project;
-            }
-            if merged.gemini_5h.is_none() {
-                merged.gemini_5h = direct.gemini_5h;
-            }
-            if merged.gemini_weekly.is_none() {
-                merged.gemini_weekly = direct.gemini_weekly;
-            }
-            if merged.third_party_5h.is_none() {
-                merged.third_party_5h = direct.third_party_5h;
-            }
-            if merged.third_party_weekly.is_none() {
-                merged.third_party_weekly = direct.third_party_weekly;
-            }
-        }
-        let tier = merged.plan_tier.clone();
-        (label, email, tier, merged)
+        let snap = fetch_active_via_agy_cli()?;
+        let tier = snap.plan_tier.clone();
+        (label, email, tier, snap)
     };
 
     if json {
@@ -200,7 +166,7 @@ async fn render_usage_once(
     if !snap.banked_resets.is_empty() {
         for r in &snap.banked_resets {
             let status = if r.is_claimable_now() {
-                ansi::green("claimable")
+                ansi::green("claimable in `agy` /usage")
             } else {
                 ansi::dim(&r.ineligible_reason_label())
             };
@@ -223,57 +189,10 @@ async fn render_usage_once(
     Ok(())
 }
 
-/// `agyctl resets`: List banked resets across all accounts, redeem for one alias, or claim
-/// soon-expiring resets on exhausted accounts.
-pub async fn run_resets(
-    paths: &AppPaths,
-    redeem: Option<&str>,
-    claim: bool,
-    within_days: i64,
-    yes: bool,
-    json: bool,
-) -> Result<()> {
-    if let Some(alias) = redeem {
-        return run_reset(paths, Some(alias), None, yes).await;
-    }
-
+/// `agyctl resets`: List banked resets across all accounts from unmodified `agy usage --json`.
+pub async fn run_resets(paths: &AppPaths, json: bool) -> Result<()> {
     let now = Utc::now();
     let candidates = load_all_candidates(paths, true).await?;
-
-    if claim {
-        let cutoff = now + ChronoDuration::days(within_days.max(0));
-        let mut claimed = 0usize;
-        for c in &candidates {
-            if let Ok(reset) = c.snapshot.select_soonest_eligible_reset(None) {
-                let lapses_soon = reset.expire_time.is_some_and(|exp| exp <= cutoff);
-                if lapses_soon {
-                    confirm_reset(&c.alias, reset, yes)?;
-                    let updated = execute_reset_claim(
-                        paths,
-                        &c.alias,
-                        c.source,
-                        &reset.reset_id,
-                        c.snapshot.cloudaicompanion_project.as_deref(),
-                    )
-                    .await?;
-                    println!(
-                        "Redeemed banked reset `{}` on `{}` (new Gemini 5h: {}, 3P 5h: {})",
-                        reset.reset_id,
-                        c.alias,
-                        fmt_opt_bucket(&updated.gemini_5h),
-                        fmt_opt_bucket(&updated.third_party_5h),
-                    );
-                    claimed += 1;
-                }
-            }
-        }
-        if claimed == 0 {
-            println!(
-                "No exhausted accounts have banked resets lapsing within {within_days} day(s)."
-            );
-        }
-        return Ok(());
-    }
 
     if json {
         let rows: Vec<serde_json::Value> = candidates
@@ -332,17 +251,19 @@ pub async fn run_resets(
         println!("No banked quota resets currently held across your accounts.");
     } else {
         println!("{table}");
+        println!(
+            "{}",
+            ansi::dim(
+                "Tip: run `agyctl reset <alias>` to open unmodified `agy` for that account and claim a reset in `/usage`."
+            )
+        );
     }
     Ok(())
 }
 
-/// `agyctl reset [alias]`: Redeem the soonest-expiring qualifying banked reset (or `--reset-id`).
-pub async fn run_reset(
-    paths: &AppPaths,
-    alias: Option<&str>,
-    reset_id: Option<&str>,
-    yes: bool,
-) -> Result<()> {
+/// `agyctl reset [alias]`: Inspect banked resets on `alias` and open unmodified `agy` inside its
+/// isolated exec home so the user can claim the reset directly in `/usage`.
+pub async fn run_reset(paths: &AppPaths, alias: Option<&str>) -> Result<()> {
     let store = ProfileStore::new(paths.clone());
     let target_alias = if let Some(a) = alias {
         a.to_string()
@@ -353,100 +274,34 @@ pub async fn run_reset(
             .context("no active account set; pass an explicit alias: `agyctl reset <alias>`")?
     };
 
-    let candidates = load_all_candidates(paths, true).await?;
-    let found = candidates
-        .into_iter()
-        .find(|c| c.alias == target_alias)
-        .with_context(|| format!("account `{target_alias}` not found"))?;
+    let prof = store.get(&target_alias).with_context(|| {
+        format!(
+            "local profile `{target_alias}` not found (sign in locally with `agyctl login {target_alias}`)"
+        )
+    })?;
 
-    let reset = found
-        .snapshot
-        .select_claimable_reset(reset_id)
-        .map_err(anyhow::Error::from)?;
-
-    confirm_reset(&found.alias, reset, yes)?;
-
-    let updated = execute_reset_claim(
-        paths,
-        &found.alias,
-        found.source,
-        &reset.reset_id,
-        found.snapshot.cloudaicompanion_project.as_deref(),
-    )
-    .await?;
-
+    let exec_home = provision_exec_home(paths, &prof.alias, &prof.envelope)?;
     println!(
-        "Redeemed banked reset `{}` on `{}` (Gemini 5h: {}, Weekly: {}, 3P 5h: {}, Weekly: {})",
-        reset.reset_id,
-        found.alias,
-        fmt_opt_bucket(&updated.gemini_5h),
-        fmt_opt_bucket(&updated.gemini_weekly),
-        fmt_opt_bucket(&updated.third_party_5h),
-        fmt_opt_bucket(&updated.third_party_weekly),
+        "Launching unmodified `agy` for `{}` in isolated home {}.",
+        prof.alias,
+        exec_home.home_dir.display()
     );
-    Ok(())
-}
+    println!(
+        "{}",
+        ansi::cyan("Run `/usage` inside `agy` to apply an eligible banked quota reset.")
+    );
 
-/// Execute the actual idempotent reset redemption locally or via `agyctl-central`.
-pub async fn execute_reset_claim(
-    paths: &AppPaths,
-    alias: &str,
-    source: ActiveSource,
-    reset_id: &str,
-    project: Option<&str>,
-) -> Result<QuotaSnapshot> {
-    let request_id = format!("agyctl-reset-{}", Uuid::new_v4());
-    match source {
-        ActiveSource::Local => {
-            let store = ProfileStore::new(paths.clone());
-            let prof = store.get(alias)?;
-            let http = reqwest::Client::new();
-            let updated = claim_banked_quota_reset(
-                &http,
-                &prof.envelope.token.access_token,
-                reset_id,
-                &request_id,
-                project,
-                None,
-            )
-            .await?;
-            Ok(updated)
-        }
-        #[cfg(feature = "central")]
-        ActiveSource::Server | ActiveSource::Borrowed => {
-            let conn = crate::central::client::ServerConnection::load(paths)?
-                .context("not connected to account server")?;
-            let client = crate::central::client::CentralClient::from_connection(&conn);
-            client
-                .claim_reset(alias, Some(reset_id.to_string()), &request_id)
-                .await
-        }
-        #[cfg(not(feature = "central"))]
-        ActiveSource::Server | ActiveSource::Borrowed => {
-            bail!("central feature disabled in this build")
-        }
-    }
-}
+    let mut cmd = Command::new("agy");
+    cmd.env(PINNED_ALIAS_ENV, &prof.alias);
+    exec_home.apply_env(&mut cmd);
 
-fn confirm_reset(alias: &str, reset: &BankedReset, yes: bool) -> Result<()> {
-    if yes {
-        return Ok(());
-    }
-    if !std::io::stdin().is_terminal() {
-        bail!(
-            "refusing to redeem banked reset `{}` on `{alias}` in non-interactive shell without `-y`/`--yes`",
-            reset.reset_id
-        );
-    }
-    let ok = dialoguer::Confirm::new()
-        .with_prompt(format!(
-            "Redeem banked reset `{}` on `{alias}`?",
-            reset.reset_id
-        ))
-        .default(false)
-        .interact()?;
-    if !ok {
-        bail!("aborted reset redemption");
+    let status = cmd
+        .status()
+        .context("failed to spawn `agy` (is Antigravity CLI installed and on PATH?)")?;
+    capture_rotated_token(paths, &prof.alias, &exec_home);
+
+    if !status.success() {
+        bail!("`agy` exited with status {}", status.code().unwrap_or(1));
     }
     Ok(())
 }
@@ -455,10 +310,4 @@ fn render_bar(pct: u8, width: usize) -> String {
     let filled = ((usize::from(pct) * width) + 50) / 100;
     let empty = width.saturating_sub(filled);
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
-}
-
-fn fmt_opt_bucket(b: &Option<QuotaBucket>) -> String {
-    b.as_ref()
-        .map(|x| format!("{}%", x.remaining_pct()))
-        .unwrap_or_else(|| "-".to_string())
 }

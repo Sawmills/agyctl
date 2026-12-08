@@ -1,10 +1,6 @@
 //! State-aware interactive & agent-readable quickstart (`agyctl quickstart [TOPIC] [--json]`).
 //!
-//! Designed for two audiences at once:
-//! 1. Humans who forgot how to import/migrate an account, add a second account, check quotas,
-//!    redeem a banked reset, or connect to `agyctl-central`.
-//! 2. AI coding agents discovering the CLI contract, JSON-capable commands, non-interactive flags,
-//!    and safety invariants in a single fast offline call (`agyctl quickstart --json`).
+//! Strictly offline (zero network calls) so both humans and AI agents get instant answers.
 
 use std::process::Command;
 
@@ -21,20 +17,20 @@ use crate::store::ProfileStore;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum QuickstartTopic {
-    /// Import your current live Antigravity login or migrate local profiles to agyctl-central
-    #[value(alias = "import", alias = "adopt", alias = "transfer")]
+    /// Import your current live Antigravity login or sync metadata to agyctl-central
+    #[value(alias = "import", alias = "adopt", alias = "push")]
     Migrate,
     /// Add, label, rename, list, or remove Google AI Pro/Ultra accounts
     #[value(alias = "accounts", alias = "login")]
     Add,
-    /// Inspect Gemini + 3P (Claude/GPT) quotas, AI credits, and redeem banked resets
+    /// Inspect Gemini + 3P (Claude/GPT) quotas, AI credits, and banked resets
     #[value(alias = "quotas", alias = "resets", alias = "status")]
     Usage,
-    /// Launch `agy` with failover, switch accounts, pin sessions via relay, or run `exec`/`acp`
-    #[value(alias = "switch", alias = "pin", alias = "relay", alias = "exec")]
+    /// Launch unmodified `agy` in isolated homes, switch accounts, or run `exec`/`acp`
+    #[value(alias = "switch", alias = "pin", alias = "exec")]
     Launch,
-    /// Connect to agyctl-central, pin Antigravity App/IDE (`app-auth`), lend accounts, or lease
-    #[value(alias = "central", alias = "app-auth", alias = "team")]
+    /// Connect machines to `agyctl-central` for metadata dashboard & swarm soft leases
+    #[value(alias = "central", alias = "leases")]
     Server,
     /// Machine-readable contract, JSON commands, non-interactive flags, and safety rules for AI agents
     #[value(
@@ -74,8 +70,6 @@ pub struct DetectedState {
     pub central_connected: bool,
     pub central_server_url: Option<String>,
     pub central_user: Option<String>,
-    pub app_auth_account: Option<String>,
-    pub relay_ca_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -214,29 +208,18 @@ pub fn detect_machine_state(paths: &AppPaths) -> DetectedState {
     };
 
     #[cfg(feature = "central")]
-    let (central_connected, central_server_url, central_user, app_auth_account) = {
-        let conn = crate::central::client::ServerConnection::load(paths)
+    let (central_connected, central_server_url, central_user) = {
+        match crate::central::client::ServerConnection::load(paths)
             .ok()
-            .flatten();
-        let aa = crate::central::app_auth::AppAuthConfig::load(paths)
-            .ok()
-            .flatten();
-        match conn {
-            Some(c) => (
-                true,
-                Some(c.server_url),
-                Some(c.user),
-                aa.map(|a| a.account_alias),
-            ),
-            None => (false, None, None, aa.map(|a| a.account_alias)),
+            .flatten()
+        {
+            Some(c) => (true, Some(c.server_url), Some(c.user)),
+            None => (false, None, None),
         }
     };
 
     #[cfg(not(feature = "central"))]
-    let (central_connected, central_server_url, central_user, app_auth_account) =
-        (false, None, None, None);
-
-    let relay_ca_ready = paths.ca_dir().join("relay-ca.pem").exists();
+    let (central_connected, central_server_url, central_user) = (false, None, None);
 
     DetectedState {
         agy_cli_installed,
@@ -252,8 +235,6 @@ pub fn detect_machine_state(paths: &AppPaths) -> DetectedState {
         central_connected,
         central_server_url,
         central_user,
-        app_auth_account,
-        relay_ca_ready,
     }
 }
 
@@ -314,15 +295,15 @@ fn build_recommendations(state: &DetectedState) -> Vec<RecommendedStep> {
             "Import your current live Antigravity login into agyctl without signing in again."
                 .to_string(),
         );
-    } else if state.saved_profiles.is_empty() && !state.central_connected {
+    } else if state.saved_profiles.is_empty() {
         push(
             "agyctl login work".to_string(),
-            "Sign into your first Google Antigravity account in an isolated login home."
+            "Sign into your first Google Antigravity account via unmodified `agy` in an isolated login home."
                 .to_string(),
         );
     }
 
-    if state.saved_profiles.len() <= 1 && !state.central_connected {
+    if state.saved_profiles.len() <= 1 {
         let second = if state.saved_profiles.iter().any(|a| a == "personal") {
             "ultra-2"
         } else {
@@ -330,16 +311,16 @@ fn build_recommendations(state: &DetectedState) -> Vec<RecommendedStep> {
         };
         push(
             format!("agyctl login {second}"),
-            "Add another Google AI Pro/Ultra account (isolated home; never clobbers your live login) so `agyctl agy` can balance load and recover past 429s."
+            "Add another Google AI Pro/Ultra account in an isolated home so `agyctl agy` can balance load across your own accounts."
                 .to_string(),
         );
     }
 
     if state.central_connected && !state.saved_profiles.is_empty() {
         push(
-            "agyctl migrate --all".to_string(),
+            "agyctl push --all".to_string(),
             format!(
-                "Upload your {} local profile(s) to {} (add `--remove-local` to delete local copies after upload).",
+                "Sync quota metadata for your {} local profile(s) to {} (OAuth tokens stay local).",
                 state.saved_profiles.len(),
                 state
                     .central_server_url
@@ -351,11 +332,11 @@ fn build_recommendations(state: &DetectedState) -> Vec<RecommendedStep> {
 
     push(
         "agyctl usage".to_string(),
-        "View live Gemini & 3P (Claude/GPT) quotas, AI credits, and banked resets.".to_string(),
+        "View live Gemini & 3P (Claude/GPT) quotas, AI credits, and banked resets via unmodified `agy`.".to_string(),
     );
     push(
         "agyctl agy".to_string(),
-        "Launch `agy` on the least-loaded account for your model with automatic 429 failover."
+        "Launch unmodified `agy` on your least-loaded account in an isolated home with automatic quota failover."
             .to_string(),
     );
 
@@ -369,8 +350,8 @@ fn all_workflows(state: &DetectedState) -> Vec<WorkflowPlaybook> {
     vec![
         WorkflowPlaybook {
             topic: "migrate",
-            title: "1. Import or Migrate Your Accounts",
-            summary: "Capture your current signed-in Antigravity account locally, or transfer saved profiles onto agyctl-central.",
+            title: "1. Import Local Accounts & Sync Metadata",
+            summary: "Capture your current signed-in Antigravity account locally, and optionally sync quota metadata to agyctl-central.",
             commands: vec![
                 WorkflowCommand {
                     command: format!("agyctl save {suggested}"),
@@ -381,53 +362,39 @@ fn all_workflows(state: &DetectedState) -> Vec<WorkflowPlaybook> {
                 },
                 WorkflowCommand {
                     command: "agyctl connect --server https://YOUR-SERVER".to_string(),
-                    description: "Enroll this machine with your team's `agyctl-central` server via company SSO.",
+                    description: "Enroll this machine with `agyctl-central` via SSO for dashboard visibility & soft swarm leases.",
                     interactive: true,
                     mutates_global_keyring: false,
                     json_supported: false,
                 },
                 WorkflowCommand {
-                    command: "agyctl migrate --all".to_string(),
-                    description: "Upload all saved local profiles to `agyctl-central` (or pass a single alias: `agyctl migrate work`).",
-                    interactive: false,
-                    mutates_global_keyring: false,
-                    json_supported: false,
-                },
-                WorkflowCommand {
-                    command: "agyctl migrate --all --remove-local".to_string(),
-                    description: "Upload all local profiles to `agyctl-central` and remove local refresh tokens once verified.",
+                    command: "agyctl push --all".to_string(),
+                    description: "Sync quota metadata for all local profiles to `agyctl-central` (zero OAuth tokens leave your machine).",
                     interactive: false,
                     mutates_global_keyring: false,
                     json_supported: false,
                 },
             ],
             notes: vec![
-                "Already logged into `agy`? Start with `agyctl save <alias>` — it reads your OS keyring directly.",
-                "In `agyctl-central` mode, refresh tokens stay encrypted on the server and never live on laptops.",
+                "Google OAuth credentials stay strictly local on each machine — `agyctl-central` stores only quota metadata and soft leases.",
+                "All token refreshes and quota queries are executed by the unmodified `agy` CLI.",
             ],
         },
         WorkflowPlaybook {
             topic: "add",
             title: "2. Add & Manage Accounts",
-            summary: "Sign into additional Google AI Pro/Ultra accounts in isolated login homes without touching your active session.",
+            summary: "Sign into additional Google AI Pro/Ultra accounts via unmodified `agy` in isolated login homes without touching your active session.",
             commands: vec![
                 WorkflowCommand {
                     command: "agyctl login personal".to_string(),
-                    description: "Open an isolated sign-in (`~/.agyctl/login-homes/personal`); uploads to `agyctl-central` if connected, else saves locally.",
-                    interactive: true,
-                    mutates_global_keyring: false,
-                    json_supported: false,
-                },
-                WorkflowCommand {
-                    command: "agyctl login --local personal".to_string(),
-                    description: "Save a profile locally even when this machine is connected to `agyctl-central`.",
+                    description: "Launch unmodified `agy` in `~/.agyctl/login-homes/personal` and save the resulting local profile.",
                     interactive: true,
                     mutates_global_keyring: false,
                     json_supported: false,
                 },
                 WorkflowCommand {
                     command: "agyctl list --json".to_string(),
-                    description: "List all local, server, and borrowed accounts (omit `--json` for a table).",
+                    description: "List all local and remote-synced accounts (omit `--json` for a table).",
                     interactive: false,
                     mutates_global_keyring: false,
                     json_supported: true,
@@ -441,14 +408,14 @@ fn all_workflows(state: &DetectedState) -> Vec<WorkflowPlaybook> {
                 },
             ],
             notes: vec![
-                "Each account is identified by its Google subject (`sub`) + email + workspace domain (`hd`), never by alias alone.",
+                "Each account is identified by email + auth method + workspace domain, never by alias alone.",
                 "Re-running `agyctl login` for an account you already saved updates that existing profile instead of creating a duplicate.",
             ],
         },
         WorkflowPlaybook {
             topic: "usage",
             title: "3. Check Quotas, Credits & Banked Resets",
-            summary: "Monitor dual-group (`Gemini` + `3P` Claude/GPT) 5h/weekly windows, AI credits, and redeem banked quota resets.",
+            summary: "Monitor dual-group (`Gemini` + `3P` Claude/GPT) 5h/weekly windows, AI credits, and banked resets via unmodified `agy`.",
             commands: vec![
                 WorkflowCommand {
                     command: "agyctl usage".to_string(),
@@ -472,40 +439,39 @@ fn all_workflows(state: &DetectedState) -> Vec<WorkflowPlaybook> {
                     json_supported: true,
                 },
                 WorkflowCommand {
-                    command: "agyctl reset work --yes".to_string(),
-                    description: "Redeem the soonest-expiring eligible reset on an exhausted account (or `agyctl resets --claim --yes`).",
-                    interactive: false,
+                    command: "agyctl reset work".to_string(),
+                    description: "Open unmodified `agy` in `work`'s isolated home so you can apply a banked reset inside `/usage`.",
+                    interactive: true,
                     mutates_global_keyring: false,
                     json_supported: false,
                 },
             ],
             notes: vec![
-                "Banked resets are only redeemed when a quota window is exhausted; explicit account selection never spends a reset.",
                 "Install the native statusline hook once with `agyctl statusline --install` for passive real-time quota updates.",
             ],
         },
         WorkflowPlaybook {
             topic: "launch",
             title: "4. Switch, Pin & Auto-Recover Sessions",
-            summary: "Launch `agy` with model-aware selection and automatic 429 recovery, or pin parallel lanes without touching your global keyring.",
+            summary: "Launch unmodified `agy` in per-account isolated `$HOME` directories with zero TLS interception and zero host keyring mutation.",
             commands: vec![
                 WorkflowCommand {
                     command: "agyctl agy".to_string(),
-                    description: "Auto-select the least-loaded included account for your model and recover automatically on 429s.",
+                    description: "Auto-select your least-loaded included account for the requested model and fail over automatically on quota exhaustion.",
                     interactive: true,
                     mutates_global_keyring: false,
                     json_supported: false,
                 },
                 WorkflowCommand {
                     command: "agyctl agy --account work -- --model claude-sonnet-4-6".to_string(),
-                    description: "Pin one session via loopback HTTPS relay without mutating the OS keyring or moving other terminals.",
+                    description: "Pin one session in `~/.agyctl/exec-homes/work` without mutating the host OS keyring or moving other terminals.",
                     interactive: true,
                     mutates_global_keyring: false,
                     json_supported: false,
                 },
                 WorkflowCommand {
-                    command: "agyctl exec --account work -- python3 agent.py".to_string(),
-                    description: "Run any CLI, SDK script, or tool pinned to `work` via relay (`HTTPS_PROXY` + `AGY_CA_CERT`).",
+                    command: "agyctl exec --account work -- agy -p \"hello\"".to_string(),
+                    description: "Run any child command pinned to `work` inside its isolated exec home.",
                     interactive: false,
                     mutates_global_keyring: false,
                     json_supported: false,
@@ -519,53 +485,52 @@ fn all_workflows(state: &DetectedState) -> Vec<WorkflowPlaybook> {
                 },
             ],
             notes: vec![
-                "Prefer `agyctl agy --account <alias>` or `agyctl exec --account <alias> -- <cmd>` when running multiple parallel lanes.",
-                "GCP PAYG (`--allow-billing`), AI credit overages (`--allow-overage`), and resets (`--allow-resets`) are opt-in and independent.",
+                "Isolated exec homes share `~/.gemini/config`, skills, MCP config, conversations, `.ssh`, and `.gitconfig` via symlinks while keeping `antigravity-oauth-token` private per account.",
+                "GCP PAYG (`--allow-billing`) and AI credit overages (`--allow-overage`) are opt-in and independent.",
             ],
         },
         WorkflowPlaybook {
             topic: "server",
-            title: "5. Account Server, Desktop App & Team Workflows",
-            summary: "Pin Antigravity 2.0 App & IDE extensions to short-lived server tokens, lend spare accounts, and coordinate parallel swarms.",
+            title: "5. Multi-Machine Coordination (`agyctl-central`)",
+            summary: "Coordinate quotas and swarm soft leases across your own machines without ever uploading Google OAuth credentials.",
             commands: vec![
                 WorkflowCommand {
-                    command: "agyctl app-auth enable --account work".to_string(),
-                    description: "Refresh short-lived access tokens for Antigravity 2.0 App & IDE extensions via launchd/systemd (no refresh token on disk).",
-                    interactive: false,
-                    mutates_global_keyring: true,
-                    json_supported: false,
-                },
-                WorkflowCommand {
-                    command: "agyctl loans lend personal --to teammate@company.com".to_string(),
-                    description: "Temporarily lend a server account to a teammate (lender lanes keep priority).",
+                    command: "agyctl lease acquire --group 3p --lane worker-1 --json".to_string(),
+                    description: "Acquire a soft swarm lease so parallel agents spread cleanly across your accounts.",
                     interactive: false,
                     mutates_global_keyring: false,
-                    json_supported: false,
+                    json_supported: true,
                 },
                 WorkflowCommand {
-                    command: "agyctl lease acquire --group 3p --lane worker-1 --json".to_string(),
-                    description: "Acquire a soft swarm lease so parallel agents spread cleanly across accounts.",
+                    command: "agyctl devices --json".to_string(),
+                    description: "List enrolled machines (pass `--revoke <ID>` to revoke a machine).",
+                    interactive: false,
+                    mutates_global_keyring: false,
+                    json_supported: true,
+                },
+                WorkflowCommand {
+                    command: "agyctl audit --json".to_string(),
+                    description: "Inspect recent metadata sync, machine enrollment, and lease activity.",
                     interactive: false,
                     mutates_global_keyring: false,
                     json_supported: true,
                 },
                 WorkflowCommand {
                     command: "agyctl doctor --json".to_string(),
-                    description: "Verify `agy` CLI, keyring, relay CA, account server, `app-auth`, and `~/.gemini` state.",
+                    description: "Verify `agy` CLI, keyring, local profiles, coordination server, and `~/.gemini` state.",
                     interactive: false,
                     mutates_global_keyring: false,
                     json_supported: true,
                 },
             ],
             notes: vec![
-                "Run `agyctl devices --json` and `agyctl devices --revoke <ID>` to audit or revoke enrolled machines.",
                 "Cap local `~/.gemini` growth safely with `agyctl state cap` (dry-run) or `agyctl state cap --apply`.",
             ],
         },
         WorkflowPlaybook {
             topic: "agents",
             title: "6. Using `agyctl` from AI Agents & Automation",
-            summary: "Deterministic JSON output, non-interactive flags, and zero-mutation pinning for autonomous coding agents and CI.",
+            summary: "Deterministic JSON output, non-interactive flags, and zero-mutation isolated homes for autonomous coding agents and CI.",
             commands: vec![
                 WorkflowCommand {
                     command: "agyctl quickstart --json".to_string(),
@@ -590,15 +555,15 @@ fn all_workflows(state: &DetectedState) -> Vec<WorkflowPlaybook> {
                 },
                 WorkflowCommand {
                     command: "agyctl exec --account <alias> -- <cmd>".to_string(),
-                    description: "Execute a child command pinned to one account via loopback relay without mutating global OS auth.",
+                    description: "Execute a child command pinned to one account inside its isolated exec home without mutating global OS auth.",
                     interactive: false,
                     mutates_global_keyring: false,
                     json_supported: false,
                 },
             ],
             notes: vec![
-                "Never parse ANSI tables in agent loops; use `--json` (available on `quickstart`, `status`, `usage`, `list`, `whoami`, `doctor`, `resets`, `credits`, `rate`, `devices`, `loans list`, `lease`, `state cap`, `use --history`).",
-                "In non-interactive shells, pass `--yes` (`-y`) for `reset`/`resets` and explicit `--allow-billing`, `--allow-overage`, or `--allow-resets` when authorized.",
+                "Never parse ANSI tables in agent loops; use `--json` (available on `quickstart`, `status`, `usage`, `list`, `whoami`, `doctor`, `resets`, `credits`, `rate`, `devices`, `audit`, `lease`, `state cap`, `use --history`).",
+                "Pass explicit `--allow-billing` or `--allow-overage` only when authorized.",
                 "Set `NO_COLOR=1` for plain text logs. Child processes receive `AGYCTL_PINNED_ALIAS` automatically.",
             ],
         },
@@ -621,29 +586,28 @@ fn build_agent_contract() -> AgentContract {
             "agyctl use --history --json",
             "agyctl state cap --json",
             "agyctl devices --json",
-            "agyctl loans list --json",
+            "agyctl audit --json",
             "agyctl lease acquire --json",
             "agyctl lease list --json",
         ],
         non_interactive_rules: vec![
             "Use `--json` for machine parsing instead of scraping terminal tables.",
-            "Pass `--yes` (`-y`) to `agyctl reset` or `agyctl resets --redeem` / `--claim` in non-interactive shells.",
-            "Pass `--allow-billing`, `--allow-overage`, and `--allow-resets` separately and only when explicitly authorized; none implies another.",
+            "Pass `--allow-billing` and `--allow-overage` separately and only when explicitly authorized; neither implies the other.",
             "Pass `--allow-adopt` to `save`/`login` only when intentionally adopting an unidentifiable legacy profile.",
-            "Avoid `agyctl switch` and `agyctl login` in headless scripts (both require interactive TTY/browser); use `agyctl use <alias>` or `agyctl exec --account <alias> -- <cmd>` instead.",
+            "Avoid `agyctl switch`, `agyctl login`, and `agyctl reset` in headless scripts (they require interactive TTY/browser); use `agyctl use <alias>` or `agyctl exec --account <alias> -- <cmd>` instead.",
         ],
         preferred_agent_patterns: vec![
             "Check setup state offline first: `agyctl quickstart --json`.",
-            "Pick an account with remaining headroom for the target model group (`gemini` vs `3p`): `agyctl status --json`.",
+            "Pick a local account with remaining headroom for the target model group (`gemini` vs `3p`): `agyctl status --json`.",
             "Pin concurrent subagents without fighting over the OS keyring: `agyctl exec --account <alias> -- <command>` or `agyctl agy --account <alias> -- <args>`.",
-            "Coordinate swarm workers on `agyctl-central`: `agyctl lease acquire --group <gemini|3p> --lane <id> --json`.",
+            "Coordinate swarm workers across your own machines on `agyctl-central`: `agyctl lease acquire --group <gemini|3p> --lane <id> --json`.",
         ],
         safety_invariants: vec![
+            "Zero direct calls to Google Antigravity APIs or Google OAuth endpoints: unmodified `agy` handles all auth, refreshes, and quota queries.",
+            "Zero TLS interception / MITM proxy: per-account isolation uses isolated `$HOME` directories (`~/.agyctl/exec-homes/<alias>`).",
+            "Zero Google OAuth credentials stored on `agyctl-central`; zero cross-user account sharing.",
             "Recovery never auto-selects usage-based (GCP PAYG / Gemini API key) accounts.",
             "Overage billing (`useG1Credits: true`) is disabled unless `--allow-overage` is passed.",
-            "Explicit account selection (`use <alias>`, `agy --account <alias>`, `exec --account <alias>`) never redeems banked resets.",
-            "Loopback relay pinning (`agy --account`, `exec --account`, `acp --account`) never mutates the global OS keyring.",
-            "Refresh tokens never leave `agyctl-central` in account-server mode.",
         ],
         env_vars: vec![
             EnvVarSpec {
@@ -692,11 +656,10 @@ fn print_human(
     println!(
         "{}\n",
         ansi::dim(
-            "Multi-account manager, dual-group quota router, and automatic 429 recovery for Google Antigravity."
+            "Multi-account manager and dual-group quota router for unmodified Google Antigravity (`agy`)."
         )
     );
 
-    // 1. Live detected state (instant, offline)
     println!("{}", ansi::bold("Detected Setup (offline check)"));
     if state.agy_cli_installed {
         println!(
@@ -748,16 +711,15 @@ fn print_human(
 
     if state.central_connected {
         println!(
-            "  {} Account server: connected to {} as {}",
+            "  {} Coordination server: connected to {} as {} (metadata-only)",
             ansi::green("✔"),
             state.central_server_url.as_deref().unwrap_or("unknown"),
             state.central_user.as_deref().unwrap_or("unknown")
         );
     } else {
-        println!("  {} Account server: local-only mode", ansi::dim("·"));
+        println!("  {} Coordination server: local-only mode", ansi::dim("·"));
     }
 
-    // 2. Recommended next steps (only on full quickstart or migrate/add)
     if topic.is_none() || matches!(topic, Some(QuickstartTopic::Migrate | QuickstartTopic::Add)) {
         println!("\n{}", ansi::bold("Recommended Next Steps"));
         for step in recommended_next {
@@ -770,7 +732,6 @@ fn print_human(
         }
     }
 
-    // 3. Workflow playbooks
     for wf in workflows {
         println!("\n{}", ansi::bold(&ansi::cyan(wf.title)));
         println!("  {}", ansi::dim(wf.summary));
@@ -785,7 +746,6 @@ fn print_human(
         }
     }
 
-    // Extra deep-dive when user specifically asks for `agents`
     if topic == Some(QuickstartTopic::Agents) {
         println!("\n{}", ansi::bold("JSON-Capable Commands"));
         for cmd in &agent_contract.json_commands {
@@ -800,7 +760,7 @@ fn print_human(
     println!(
         "\n{}",
         ansi::dim(
-            "Filter by topic: agyctl quickstart <migrate|add|usage|launch|server|agents>  ·  Machine-readable for AI agents: agyctl quickstart --json"
+            "Run `agyctl quickstart <topic>` for details (migrate|add|usage|launch|server|agents) or `agyctl quickstart --json`."
         )
     );
 }

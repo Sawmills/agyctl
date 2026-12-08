@@ -1,4 +1,7 @@
-//! Thin entry point for the `agyctl-central` HA account server binary.
+//! Thin entry point for the `agyctl-central` metadata & coordination server binary.
+//!
+//! `agyctl-central` stores zero Google Antigravity OAuth tokens; it coordinates quota telemetry,
+//! enrolled machines, and per-user swarm soft-leases across a user's own devices.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -8,8 +11,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use agyctl::auth::oauth::OAuthClientConfig;
-use agyctl::central::owner::RefreshOwner;
 use agyctl::central::server::{CentralAppState, build_router};
 use agyctl::central::sso::SsoManager;
 use agyctl::central::storage::CentralStore;
@@ -20,7 +21,7 @@ use agyctl::central::vault::VaultCipher;
 #[derive(Parser)]
 #[command(
     name = "agyctl-central",
-    about = "PostgreSQL HA account server for Google Antigravity (`agyctl`)",
+    about = "Metadata dashboard & swarm soft-lease coordinator for `agyctl` (zero OAuth tokens stored)",
     version
 )]
 struct CentralCli {
@@ -30,12 +31,12 @@ struct CentralCli {
 
 #[derive(Subcommand)]
 enum CentralCommand {
-    /// Generate a fresh 256-bit vault key file if it does not exist.
+    /// Generate a fresh 256-bit session signing key file if it does not exist.
     Setup {
         #[arg(long)]
         key_file: PathBuf,
     },
-    /// Run PostgreSQL schema migrations and verify database readiness.
+    /// Run PostgreSQL schema migrations (and scrub any legacy credential envelopes).
     Migrate {
         #[arg(long)]
         database_url: Option<String>,
@@ -64,8 +65,8 @@ enum CentralCommand {
         /// Optional RDS CA PEM bundle (or `AGYCTL_CENTRAL_DB_CA_FILE`).
         #[arg(long)]
         db_ca_file: Option<PathBuf>,
-        /// Quota poll interval in seconds (0 disables background polling).
-        #[arg(long, default_value_t = 120)]
+        /// Deprecated no-op kept for backward compatibility with existing manifests.
+        #[arg(long, default_value_t = 0, hide = true)]
         poll_interval_secs: u64,
         /// Trusted SSO identity header used only when `--sso-config` is omitted.
         #[arg(long, default_value = "x-agyctl-sso-user")]
@@ -73,7 +74,7 @@ enum CentralCommand {
         /// Google Workspace OIDC config JSON (`issuer`, `client_id`, `client_secret_file`, `allowed_domains`).
         #[arg(long)]
         sso_config: Option<PathBuf>,
-        /// Optional explicit company email allow-list (repeatable).
+        /// Optional explicit email allow-list (repeatable).
         #[arg(long)]
         allow_user: Vec<String>,
     },
@@ -92,10 +93,10 @@ async fn run() -> Result<()> {
     match cli.command {
         CentralCommand::Setup { key_file } => {
             if key_file.exists() {
-                println!("Vault key already exists at {}", key_file.display());
+                println!("Session key already exists at {}", key_file.display());
             } else {
                 VaultCipher::generate_key_file(&key_file)?;
-                println!("Generated 256-bit vault key at {}", key_file.display());
+                println!("Generated 256-bit session key at {}", key_file.display());
             }
         }
         CentralCommand::Migrate {
@@ -107,7 +108,7 @@ async fn run() -> Result<()> {
                 .or_else(|| std::env::var_os("AGYCTL_CENTRAL_DB_CA_FILE").map(PathBuf::from));
             let store = PostgresStore::connect_and_migrate(&conn, ca.as_deref()).await?;
             store.check_ready().await?;
-            println!("PostgreSQL schema migration verified.");
+            println!("PostgreSQL schema migration verified (metadata-only mode).");
         }
         CentralCommand::HealthCheck { url } => {
             let resp = reqwest::Client::builder()
@@ -128,13 +129,13 @@ async fn run() -> Result<()> {
             state_file,
             database_url,
             db_ca_file,
-            poll_interval_secs,
+            poll_interval_secs: _,
             sso_header,
             sso_config,
             allow_user,
         } => {
             let vault = VaultCipher::from_key_file(&key_file)
-                .with_context(|| format!("failed to load vault key {}", key_file.display()))?;
+                .with_context(|| format!("failed to load session key {}", key_file.display()))?;
 
             let sso = match sso_config {
                 Some(path) => Some(SsoManager::from_config_file(&path, allow_user)?),
@@ -163,27 +164,16 @@ async fn run() -> Result<()> {
                 }
             };
 
-            let oauth_cfg = OAuthClientConfig::from_env();
-            let owner = Arc::new(RefreshOwner::new(
-                Arc::clone(&store),
-                vault.clone(),
-                oauth_cfg,
-            ));
-            if poll_interval_secs > 0 {
-                Arc::clone(&owner).spawn_quota_poller(Duration::from_secs(poll_interval_secs));
-            }
-
             let state = Arc::new(CentralAppState {
                 store,
                 vault,
-                owner,
                 public_url,
                 sso_header,
                 sso,
             });
             let router = build_router(state);
             let listener = tokio::net::TcpListener::bind(listen).await?;
-            println!("agyctl-central listening on http://{listen}");
+            println!("agyctl-central listening on http://{listen} (metadata-only mode)");
             axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown_signal())
                 .await?;

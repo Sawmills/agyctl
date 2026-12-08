@@ -86,18 +86,6 @@ spec:
                 secretKeyRef: { name: agyctl-postgres, key: DATABASE_URL }
             - name: AGYCTL_CENTRAL_DB_CA_FILE
               value: /etc/agyctl/rds-ca/global-bundle.pem
-            - name: AGYCTL_OAUTH_CLIENT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: agyctl-secrets
-                  key: oauth-client-id
-                  optional: true
-            - name: AGYCTL_OAUTH_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: agyctl-secrets
-                  key: oauth-client-secret
-                  optional: true
           ports:
             - { name: http, containerPort: 8787 }
           securityContext:

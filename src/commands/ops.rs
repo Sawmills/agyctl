@@ -12,13 +12,10 @@ use crate::ansi;
 use crate::auth::keyring::{KeyringBackend, SystemKeyring};
 use crate::config::AppPaths;
 use crate::quota::status_json::{CheckStatus, DoctorCheck, DoctorDocument, SCHEMA_VERSION};
-use crate::relay::ca::RelayCa;
-use crate::relay::classify::FailureClass;
-use crate::relay::evidence::read_recent_evidence;
 use crate::state_cap::{StateCapConfig, dir_size, run_state_cap};
 use crate::store::ProfileStore;
 
-/// Diagnose `agy` CLI, OS keyring, Antigravity 2.0 App / IDE surfaces, relay CA, account server,
+/// Diagnose `agy` CLI, OS keyring, isolated exec homes, metadata coordination server,
 /// and local `~/.gemini` state size.
 pub async fn run_doctor(paths: &AppPaths, json: bool) -> Result<()> {
     let mut checks = Vec::new();
@@ -85,36 +82,21 @@ pub async fn run_doctor(paths: &AppPaths, json: bool) -> Result<()> {
         }
     }
 
-    // 3. Local profiles
+    // 3. Local profiles & isolated exec homes
     let store = ProfileStore::new(paths.clone());
     let local_count = store.list().map(|v| v.len()).unwrap_or(0);
     checks.push(DoctorCheck {
         name: "local-profiles".to_string(),
         status: CheckStatus::Ok,
         summary: format!(
-            "Local profiles: {local_count} saved in {}",
-            paths.profiles_dir().display()
+            "Local profiles: {local_count} saved in {} (isolated exec homes in {})",
+            paths.profiles_dir().display(),
+            paths.exec_homes_dir().display()
         ),
         fix: None,
     });
 
-    // 4. Loopback relay CA
-    match RelayCa::load_or_create(&paths.ca_dir()) {
-        Ok(ca) => checks.push(DoctorCheck {
-            name: "relay-ca".to_string(),
-            status: CheckStatus::Ok,
-            summary: format!("Relay CA ready at {}", ca.cert_path().display()),
-            fix: None,
-        }),
-        Err(err) => checks.push(DoctorCheck {
-            name: "relay-ca".to_string(),
-            status: CheckStatus::Error,
-            summary: format!("Relay CA error: {err}"),
-            fix: Some("Check permissions on ~/.agyctl/ca/".to_string()),
-        }),
-    }
-
-    // 5. Account server & app-auth
+    // 4. Metadata coordination server
     #[cfg(feature = "central")]
     if let Ok(Some(conn)) = crate::central::client::ServerConnection::load(paths) {
         let client = crate::central::client::CentralClient::from_connection(&conn);
@@ -125,7 +107,7 @@ pub async fn run_doctor(paths: &AppPaths, json: bool) -> Result<()> {
                     name: "account-server".to_string(),
                     status: CheckStatus::Ok,
                     summary: format!(
-                        "Connected to {} as {} ({count} accounts)",
+                        "Connected to {} as {} ({count} synced accounts, metadata-only)",
                         conn.server_url, conn.user
                     ),
                     fix: None,
@@ -134,20 +116,9 @@ pub async fn run_doctor(paths: &AppPaths, json: bool) -> Result<()> {
             Err(err) => checks.push(DoctorCheck {
                 name: "account-server".to_string(),
                 status: CheckStatus::Error,
-                summary: format!("Account server {} unreachable: {err}", conn.server_url),
+                summary: format!("Coordination server {} unreachable: {err}", conn.server_url),
                 fix: Some("Verify network connectivity or re-run `agyctl connect`".to_string()),
             }),
-        }
-        if let Ok(Some(aa)) = crate::central::app_auth::AppAuthConfig::load(paths) {
-            checks.push(DoctorCheck {
-                name: "app-auth".to_string(),
-                status: CheckStatus::Ok,
-                summary: format!(
-                    "Antigravity App/IDE app-auth enabled for `{}` (interval {}s)",
-                    aa.account_alias, aa.refresh_interval_secs
-                ),
-                fix: None,
-            });
         }
     } else {
         checks.push(DoctorCheck {
@@ -158,7 +129,7 @@ pub async fn run_doctor(paths: &AppPaths, json: bool) -> Result<()> {
         });
     }
 
-    // 6. Local Antigravity state footprint
+    // 5. Local Antigravity state footprint
     let cli_bytes = dir_size(&paths.agy_cli_dir());
     let app_bytes = dir_size(&paths.agy_app_dir());
     let total_mib = (cli_bytes + app_bytes) as f64 / (1024.0 * 1024.0);
@@ -210,39 +181,15 @@ pub async fn run_doctor(paths: &AppPaths, json: bool) -> Result<()> {
 
 #[derive(Debug, Default, Serialize)]
 struct RateBucketStats {
-    requests: usize,
-    ok_2xx: usize,
     rate_limit_429: usize,
-    quota_exhausted: usize,
     overload_503: usize,
-    auth_errors: usize,
 }
 
-/// Summarize per-account requests, 429s, quota exhaustions, and 503 overloads from relay evidence
-/// and local `cli-*.log` files.
+/// Summarize recent 429s and 503 overloads observed in local `agy` CLI log files
+/// (`~/.gemini/antigravity-cli/log/*.log`).
 pub fn run_rate(paths: &AppPaths, minutes: u32, json: bool) -> Result<()> {
-    let mut by_alias: BTreeMap<String, RateBucketStats> = BTreeMap::new();
+    let mut by_source: BTreeMap<String, RateBucketStats> = BTreeMap::new();
 
-    // 1. Sanitized relay telemetry
-    for rec in read_recent_evidence(&paths.relay_dir(), minutes) {
-        let entry = by_alias.entry(rec.alias).or_default();
-        entry.requests += 1;
-        match rec.class {
-            FailureClass::Ok => entry.ok_2xx += 1,
-            FailureClass::RpmRateLimit => entry.rate_limit_429 += 1,
-            FailureClass::Quota5hExhausted | FailureClass::QuotaWeeklyExhausted => {
-                entry.rate_limit_429 += 1;
-                entry.quota_exhausted += 1;
-            }
-            FailureClass::ModelOverload503 => entry.overload_503 += 1,
-            FailureClass::AuthExpired401 | FailureClass::EntitlementDenied403 => {
-                entry.auth_errors += 1;
-            }
-            _ => {}
-        }
-    }
-
-    // 2. Scan recent `~/.gemini/antigravity-cli/log/cli-*.log` for unmanaged direct 429s
     if let Ok(entries) = std::fs::read_dir(paths.agy_cli_logs_dir()) {
         let mut logs: Vec<PathBuf> = entries
             .flatten()
@@ -250,17 +197,26 @@ pub fn run_rate(paths: &AppPaths, minutes: u32, json: bool) -> Result<()> {
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("log"))
             .collect();
         logs.sort();
-        for log_path in logs.into_iter().rev().take(3) {
+        for log_path in logs.into_iter().rev().take(5) {
             if let Ok(text) = std::fs::read_to_string(&log_path) {
-                let mut direct_429 = 0usize;
+                let mut count_429 = 0usize;
+                let mut count_503 = 0usize;
                 for line in text.lines() {
                     if line.contains("RESOURCE_EXHAUSTED") || line.contains("status 429") {
-                        direct_429 += 1;
+                        count_429 += 1;
+                    } else if line.contains("status 503") || line.contains("UNAVAILABLE") {
+                        count_503 += 1;
                     }
                 }
-                if direct_429 > 0 {
-                    let e = by_alias.entry("direct-cli-log".to_string()).or_default();
-                    e.rate_limit_429 += direct_429;
+                if count_429 > 0 || count_503 > 0 {
+                    let name = log_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("cli.log")
+                        .to_string();
+                    let e = by_source.entry(name).or_default();
+                    e.rate_limit_429 += count_429;
+                    e.overload_503 += count_503;
                 }
             }
         }
@@ -272,36 +228,28 @@ pub fn run_rate(paths: &AppPaths, minutes: u32, json: bool) -> Result<()> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "schema_version": SCHEMA_VERSION,
                 "minutes": minutes,
-                "accounts": by_alias,
+                "logs": by_source,
             }))?
         );
         return Ok(());
     }
 
-    if by_alias.is_empty() {
-        println!("No relay or rate-limit events recorded in the last {minutes}m.");
+    if by_source.is_empty() {
+        println!("No rate-limit or 503 overload events found in recent `agy` CLI logs.");
         return Ok(());
     }
 
     let mut table = Table::new();
     table.load_preset(UTF8_FULL).set_header(vec![
-        "Account",
-        "Requests",
-        "2xx",
-        "429s",
-        "Quota Exhausted",
+        "Log File",
+        "429 / Quota Exhausted",
         "503 Overload",
-        "Auth Err",
     ]);
-    for (alias, s) in by_alias {
+    for (name, s) in by_source {
         table.add_row(vec![
-            Cell::new(alias),
-            Cell::new(s.requests),
-            Cell::new(s.ok_2xx),
+            Cell::new(name),
             Cell::new(s.rate_limit_429),
-            Cell::new(s.quota_exhausted),
             Cell::new(s.overload_503),
-            Cell::new(s.auth_errors),
         ]);
     }
     println!("{table}");

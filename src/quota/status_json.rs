@@ -44,7 +44,6 @@ pub struct WhoamiDocument {
     pub email: Option<String>,
     pub auth_method: Option<AuthMethod>,
     pub source: Option<ActiveSource>,
-    pub app_auth_enabled: bool,
     pub token_remaining_minutes: Option<i64>,
     pub keyring_backend: String,
 }

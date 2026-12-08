@@ -4,7 +4,7 @@ use agyctl::auth::AuthMethod;
 use agyctl::auth::identity::AccountIdentity;
 use agyctl::central::storage::postgres::PostgresStore;
 use agyctl::central::storage::{
-    AuditEvent, CentralStore, EnrollmentChallenge, LoanRecord, MachineRecord, ServerAccountRecord,
+    AuditEvent, CentralStore, EnrollmentChallenge, MachineRecord, ServerAccountRecord,
     SoftLeaseRecord,
 };
 use agyctl::quota::{QuotaBucket, QuotaGroup, QuotaSnapshot};
@@ -58,19 +58,20 @@ async fn postgres_store_full_roundtrip() {
             None,
         ),
         plan_tier: PlanTier::Pro,
-        encrypted_envelope: "sealed-v1".to_string(),
         quota: quota.clone(),
+        reported_by_machine: Some("macbook-pg".to_string()),
         created_at: now,
         updated_at: now,
     };
 
-    // 1. Insert account with JSONB identity + quota.
+    // 1. Insert metadata-only account with JSONB identity + quota (zero OAuth tokens).
     let saved = store
         .upsert_account(acct.clone())
         .await
         .expect("upsert insert");
     assert_eq!(saved.id, acct.id);
     assert_eq!(saved.identity.email.as_deref(), Some(user.as_str()));
+    assert_eq!(saved.reported_by_machine.as_deref(), Some("macbook-pg"));
     assert_eq!(
         saved
             .quota
@@ -99,6 +100,7 @@ async fn postgres_store_full_roundtrip() {
             .map(|b| b.remaining_fraction),
         Some(0.42)
     );
+    assert_eq!(loaded.reported_by_machine.as_deref(), Some("macbook-pg"));
 
     // 3. Label + rename.
     let labeled = store
@@ -158,30 +160,7 @@ async fn postgres_store_full_roundtrip() {
         .await
         .expect("revoke_machine");
 
-    // 5. Loan + soft lease + advisory lease + audit.
-    let loan = store
-        .create_loan(LoanRecord {
-            id: Uuid::new_v4().to_string(),
-            account_id: saved.id.clone(),
-            alias: renamed_alias.clone(),
-            lender_user: user.clone(),
-            borrower_user: "borrower@sawmills.ai".to_string(),
-            expires_at: now + Duration::hours(2),
-            created_at: now,
-            ended_at: None,
-        })
-        .await
-        .expect("create_loan");
-    assert_eq!(
-        store
-            .list_loans_for_user(&user)
-            .await
-            .expect("list_loans")
-            .len(),
-        1
-    );
-    store.end_loan(&user, &loan.id).await.expect("end_loan");
-
+    // 5. Soft lease (scoped to owner_user) + audit.
     let lease = store
         .acquire_soft_lease(SoftLeaseRecord {
             id: Uuid::new_v4().to_string(),
@@ -196,28 +175,25 @@ async fn postgres_store_full_roundtrip() {
         })
         .await
         .expect("acquire_soft_lease");
-    store
-        .release_soft_lease(&lease.id)
-        .await
-        .expect("release_soft_lease");
-
-    assert!(
+    assert_eq!(
         store
-            .try_acquire_refresh_lease(&saved.id)
+            .list_active_leases_for_user(&user)
             .await
-            .expect("advisory lock")
+            .expect("list_active_leases_for_user")
+            .len(),
+        1
     );
     store
-        .release_refresh_lease(&saved.id)
+        .release_soft_lease(&user, &lease.id)
         .await
-        .expect("advisory unlock");
+        .expect("release_soft_lease");
 
     store
         .record_audit(AuditEvent {
             id: Uuid::new_v4().to_string(),
             timestamp: now,
             actor: user.clone(),
-            action: "account.add".to_string(),
+            action: "account.sync".to_string(),
             target: renamed_alias.clone(),
             detail: "postgres test".to_string(),
         })

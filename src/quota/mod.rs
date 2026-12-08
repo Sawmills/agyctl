@@ -348,11 +348,11 @@ pub struct AccountCandidate {
     pub label: Option<String>,
     pub email: Option<String>,
     pub source: ActiveSource,
+    pub reported_by_machine: Option<String>,
     pub auth_method: AuthMethod,
     pub plan_tier: PlanTier,
     pub snapshot: QuotaSnapshot,
     pub active_leases: usize,
-    pub is_borrowed: bool,
 }
 
 /// Policy constraints for automatic account selection.
@@ -380,8 +380,8 @@ pub struct SelectionOutcome {
 ///
 /// Priority tiers:
 /// 1. Included subscription accounts (Ultra > Pro > Enterprise Seat > Plus/Free) with available
-///    headroom in the demanded quota bucket(s), penalized lightly by `active_leases` and
-///    `is_borrowed` so owned accounts and unleased accounts are preferred.
+///    headroom in the demanded quota bucket(s), penalized lightly by `active_leases` so parallel
+///    swarm/Herdr lanes disperse across accounts.
 /// 2. Included accounts with AI credits remaining (ONLY if `allow_overage == true`).
 /// 3. Usage-based accounts (`gcp-payg`, `enterprise-payg`, `gemini-api-key`) ONLY if
 ///    `allow_billing == true`.
@@ -418,13 +418,12 @@ pub fn select_best_account(
             }
             // Apply soft spread penalties so parallel swarm/Herdr lanes disperse across accounts.
             let lease_penalty = (c.active_leases as f64) * 0.12;
-            let borrowed_penalty = if c.is_borrowed { 0.25 } else { 0.0 };
             let tier_bonus = match c.plan_tier {
                 PlanTier::Ultra => 0.08,
                 PlanTier::Pro | PlanTier::EnterprisePlus => 0.04,
                 _ => 0.0,
             };
-            let score = headroom + tier_bonus - lease_penalty - borrowed_penalty;
+            let score = headroom + tier_bonus - lease_penalty;
             Some((score, c))
         })
         .collect();

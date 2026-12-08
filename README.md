@@ -2,22 +2,16 @@
 
 # agyctl
 
-**Multi-account manager, dual-bucket quota monitor, loopback relay, and HA account server for Google Antigravity.**
+**Multi-account manager, dual-bucket quota monitor, and multi-machine soft-lease coordinator for the unmodified Google Antigravity CLI (`agy`).**
 
 [![CI](https://github.com/Sawmills/agyctl/actions/workflows/ci.yml/badge.svg)](https://github.com/Sawmills/agyctl/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/Sawmills/agyctl)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Run multiple Google AI Ultra, Pro, and Enterprise Antigravity accounts across macOS laptops, Linux devboxes, Antigravity 2.0 App, IDE extensions, and the Antigravity SDK without overwriting your OS keyring, breaking `$HOME`, triggering silent AI-credit charges, or duplicating refresh tokens.
+Run multiple personal or work Google AI Ultra, Pro, and Enterprise Antigravity accounts across your own macOS laptops and Linux devboxes via the **unmodified `agy` binary** in isolated per-account homes — with zero TLS interception, zero direct calls to Google's Antigravity APIs, zero credentials stored on central servers, and strict cost boundaries.
 
 [Install](#install) · [Quick Start](#quick-start) · [Workflows](#workflows) · [How It Works](#how-it-works) · [Self-Hosting](#self-hosting-agyctl-central) · [Command Reference](#command-reference) · [Contributing](#contributing)
-
-<br />
-
-<img src="docs/assets/agyctl-demo.gif" alt="agyctl product walkthrough: dual-group usage, bucket-aware routing, loopback relay, banked resets, and agyctl-central" width="880" />
-
-<sub>Rendered programmatically with [Remotion](demo-video/) · [Watch full 1080p MP4](docs/assets/agyctl-demo.mp4) · [GitHub Social Banner (1280×640)](docs/assets/social-preview.png)</sub>
 
 </div>
 
@@ -40,47 +34,44 @@ ultra-1 (dev@example.com, plan: ultra)
 AI Credits: 0  ·  Banked Resets: 2/0 (total/claimable)
 
 ❯ agyctl status
-┌───────────┬───────┬────────────────┬─────────────────────┬───────────┬────────┬────────────┬─────────────┬───────────┐
-│ Account   ┆ Plan  ┆ Gemini 5h / Wk ┆ 3P (Claude) 5h / Wk ┆ Wk Reset  ┆ Resets ┆ AI Credits ┆ State       ┆ Pace      │
-╞═══════════╪═══════╪════════════════╪═════════════════════╪═══════════╪════════╪════════════╪═════════════╪═══════════╡
-│ * ultra-1 ┆ ultra ┆ 94% / 90%      ┆ 100% / 100%         ┆ in 6d 18h ┆ 2/0    ┆ 0          ┆ server (1L) ┆ -4 behind │
-│ ultra-2   ┆ ultra ┆ 62% / 84%      ┆ 40% / 78%           ┆ in 5d 11h ┆ 1/0    ┆ 42         ┆ server (0L) ┆ +2 ahead  │
-│ pro-work  ┆ pro   ┆ 100% / 96%     ┆ 95% / 95%           ┆ in 6d 02h ┆ -      ┆ 0          ┆ local       ┆ -6 behind │
-│ Fleet     ┆       ┆                ┆                     ┆           ┆        ┆            ┆             ┆ -3 behind │
-└───────────┴───────┴────────────────┴─────────────────────┴───────────┴────────┴────────────┴─────────────┴───────────┘
+┌───────────┬───────┬────────────────┬─────────────────────┬───────────┬────────┬────────────┬───────────────┬───────────┐
+│ Account   ┆ Plan  ┆ Gemini 5h / Wk ┆ 3P (Claude) 5h / Wk ┆ Wk Reset  ┆ Resets ┆ AI Credits ┆ State         ┆ Pace      │
+╞═══════════╪═══════╪════════════════╪═════════════════════╪═══════════╪════════╪════════════╪═══════════════╪═══════════╡
+│ * ultra-1 ┆ ultra ┆ 94% / 90%      ┆ 100% / 100%         ┆ in 6d 18h ┆ 2/0    ┆ 0          ┆ local (1L)    ┆ -4 behind │
+│ ultra-2   ┆ ultra ┆ 62% / 84%      ┆ 40% / 78%           ┆ in 5d 11h ┆ 1/0    ┆ 42         ┆ local         ┆ +2 ahead  │
+│ pro-work  ┆ pro   ┆ 100% / 96%     ┆ 95% / 95%           ┆ in 6d 02h ┆ -      ┆ 0          ┆ remote:devbox ┆ -6 behind │
+│ Fleet     ┆       ┆                ┆                     ┆           ┆        ┆            ┆               ┆ -3 behind │
+└───────────┴───────┴────────────────┴─────────────────────┴───────────┴────────┴────────────┴───────────────┴───────────┘
 
 ❯ agyctl doctor
-✔ Antigravity CLI: 1.5.24
+✔ Antigravity CLI: 1.5.25
 ✔ macOS Keychain (service=gemini, account=antigravity): signed in as dev@example.com (personal, refresh_token=present)
-✔ Local profiles: 1 saved in ~/.agyctl/profiles
-✔ Relay CA ready at ~/.agyctl/ca/relay-ca.pem
-✔ Connected to https://agyctl.example.com as dev@company.com (2 accounts)
+✔ Local profiles: 2 saved in ~/.agyctl/profiles (isolated exec homes in ~/.agyctl/exec-homes)
+✔ Connected to https://agyctl.example.com as dev@company.com (3 synced accounts, metadata-only)
 ✔ ~/.gemini state: 436.5 MiB (cli=394.5 MiB, app=42.0 MiB)
 ```
 
 ## Why `agyctl`
 
-Google Antigravity stores a single active session in your OS keyring (`service="gemini"`, `account="antigravity"`), tracks separate five-hour and weekly quotas for Gemini models and third-party models (Claude Opus 5.5 and Claude Sonnet 5.5), and shares credentials across `agy` CLI, Antigravity 2.0 App, and IDE extensions. `agyctl` turns that single-login environment into a reliable multi-account fleet:
+Google Antigravity stores a single active session in your OS keyring (`service="gemini"`, `account="antigravity"`), tracks separate five-hour and weekly quotas for Gemini models and third-party models (Claude Opus/Sonnet), and shares credentials across `agy` CLI, Antigravity App, and IDE extensions. `agyctl` lets you manage your own accounts cleanly while staying strictly within Antigravity's supported harness boundaries:
 
-- **Model- and Orchestrator-aware routing.** Gemini prompts pick the account with the most `gemini` headroom, Claude prompts pick the account with the most `3p` headroom (skipping Free and Pro Trial tiers), and `Orchestrator` sessions verify headroom across every required bucket.
-- **Zero-`$HOME`-breakage concurrent lanes.** Naive `$HOME` switching breaks `git`, `ssh`, `aws`, `gh`, `cargo`, and MCP servers inside agent sessions. `agyctl agy --account <alias>` spawns an ephemeral loopback relay (`HTTPS_PROXY` + `AGY_CA_CERT`) that swaps `Authorization: Bearer` tokens in-flight on Google Antigravity endpoints and tunnels all other traffic untouched.
-- **One refresh owner per account.** `agyctl-central` encrypts Google OAuth refresh tokens with AES-256-GCM and guards refreshes with PostgreSQL advisory leases. Developer machines and Antigravity 2.0 App receive only short-lived access tokens.
-- **Three separate cost boundaries.** Banked quota resets (`--allow-resets`), Google One AI credit overages (`--allow-overage`), and pay-as-you-go accounts (`--allow-billing`) require distinct explicit flags and fail closed in non-interactive shells. Every `agyctl agy` launch injects `--settings '{"useG1Credits":false}'` by default.
-- **Day-1 banked quota reset support.** Inspect `bankedResets` across every account, spend the soonest-expiring eligible reset only after a window is exhausted, and protect remote redemptions with `requestId` idempotency keys.
+- **Unmodified `agy` everywhere.** `agyctl` never ships a Google OAuth client ID/secret, never refreshes tokens itself, never calls internal Google Antigravity APIs, and never intercepts TLS. Every sign-in, token refresh, inference call, and quota check (`agy usage --json`, `agy -p /credits --output-format json`) is executed directly by the official unmodified `agy` binary over standard TLS.
+- **Isolated per-account exec homes (zero MITM, zero config breakage).** `agyctl agy --account <alias>` provisions `~/.agyctl/exec-homes/<alias>/`, seeding only `.gemini/antigravity-cli/antigravity-oauth-token` as a real `0600` file and symlinking the rest of `$HOME` and `~/.gemini` (conversations, skills, MCP config, `.ssh`, `.gitconfig`). Multiple concurrent sessions run unmodified `agy` in parallel without mutating your host OS keyring.
+- **Model- and Orchestrator-aware routing.** Gemini prompts pick the local account with the most `gemini` headroom, Claude prompts pick the account with the most `3p` headroom (skipping Free and Pro Trial tiers), and `Orchestrator` sessions verify headroom across both pools.
+- **Separate cost boundaries.** Google One AI credit overages (`--allow-overage`) and pay-as-you-go accounts (`--allow-billing`) require distinct explicit flags. Every `agyctl agy` prompt launch injects `--settings '{"useG1Credits":false}'` by default.
+- **Metadata-only multi-machine coordination (`agyctl-central`).** Optionally connect your own laptops and devboxes to `agyctl-central` to view combined quota dashboards and coordinate swarm soft leases (`agyctl lease`) across machines. **Zero Google OAuth credentials ever leave your machine**, and each user's dashboard is strictly isolated (no cross-user account sharing).
 - **Built for daily terminal ergonomics.** Live `--watch` views, interactive fuzzy `switch`, versioned `--json` schemas (`schema_version: 1`), native `agy` `statusLine` passive quota harvesting, typo suggestions on unknown aliases, offline shell completions, and one-command `doctor` diagnostics.
 
 ## Operating Modes
 
-Both modes run through the same binary and coexist on a single machine.
-
-| Capability | Account Server (`agyctl-central`) | Local Profiles (Single Machine) |
+| Capability | Local Only | Local + `agyctl-central` |
 | --- | --- | --- |
-| Credential storage | AES-256-GCM encrypted vault in PostgreSQL; refresh tokens stay off machines | Private `~/.agyctl/profiles/` store (`0600`) |
-| Sign-in and renewal | Company SSO (`agyctl connect`) + `agyctl login <alias>` | Isolated login home (`agyctl login --local <alias>`) |
-| Switching active account | Leases short-lived access-only token into OS keyring | Offline OS keyring / SSH file swap (zero network calls) |
-| Concurrent pinned sessions | `agyctl agy --account <alias>` via loopback relay | `agyctl agy --account <alias>` or `agyctl exec --account <alias>` |
-| Antigravity 2.0 App and IDEs | `agyctl app-auth enable --account <alias>` (`launchd` / `systemd`) | Shared OS keyring slot (`service="gemini"`, `account="antigravity"`) |
-| Team sharing and swarms | `agyctl loans`, `agyctl lease`, and built-in web dashboard | Single-user local state |
+| Credential storage | Strictly local (`~/.agyctl/profiles/`, `0600`) | Strictly local — **zero OAuth tokens on server** |
+| Auth & token refresh | Official unmodified `agy` binary | Official unmodified `agy` binary |
+| Quota queries | `agy usage --json` in isolated exec homes | `agy usage --json` + metadata synced to dashboard |
+| Concurrent pinned sessions | `agyctl agy --account <alias>` / `agyctl exec` | Same + cross-machine swarm soft leases (`agyctl lease`) |
+| Switching global active account | Offline OS keyring swap (`agyctl use <alias>`) | Offline OS keyring swap (`agyctl use <alias>`) |
+| Multi-machine visibility | Single host | Built-in web dashboard across all your enrolled hosts |
 
 ---
 
@@ -113,7 +104,7 @@ cargo install --git https://github.com/Sawmills/agyctl --locked
 ```
 
 > [!NOTE]
-> To build only the local CLI and loopback relay without `agyctl-central` server dependencies, pass `--no-default-features`.
+> To build only the local CLI without `agyctl-central` server dependencies, pass `--no-default-features`.
 
 <details>
 <summary>Shell completions (zsh, bash, fish)</summary>
@@ -135,32 +126,31 @@ mkdir -p ~/.config/fish/completions && agyctl completions fish > ~/.config/fish/
 
 ## Quick Start
 
-Run `agyctl quickstart` (or bare `agyctl`) at any time for a fast, offline, state-aware guide tailored to your current machine—or pass `--json` when calling `agyctl` from an AI agent or script:
+Run `agyctl quickstart` (or bare `agyctl`) at any time for an offline, state-aware guide tailored to your current machine — or pass `--json` when calling `agyctl` from an AI agent or script:
 
 ```sh
 agyctl quickstart             # State-aware guide (detects live login, profiles, server)
-agyctl quickstart migrate     # Step-by-step account import & agyctl-central migration
+agyctl quickstart migrate     # Step-by-step account import & metadata sync
 agyctl quickstart --json      # Machine-readable state, workflows & agent contract
 ```
 
-### Local Profiles (Single Machine)
+### Local Multi-Account Setup
 
 ```sh
 agyctl save ultra-1           # Import your currently signed-in keyring account (alias: `import`)
-agyctl login ultra-2          # Add a second Google AI Ultra/Pro account in an isolated home
+agyctl login ultra-2          # Sign into a second account via unmodified `agy` in an isolated home
 agyctl usage                  # Inspect live Gemini + Claude/GPT 5h/weekly bars and resets
 agyctl status                 # Compare dual-group usage, AI credits, and fleet pace
-agyctl agy                    # Launch agy on the least-loaded account for your model
+agyctl agy                    # Launch unmodified `agy` on the least-loaded account for your model
 ```
 
-### Team Account Server (`agyctl-central`)
+### Multi-Machine Dashboard & Swarm Leases (`agyctl-central`)
 
 ```sh
 agyctl connect --server https://agyctl.example.com
-agyctl doctor                 # Verify agy CLI, keyring, relay CA, server health, and ~/.gemini
-agyctl status --watch         # Live-refreshing dual-group dashboard
-agyctl app-auth enable --account ultra-1   # Keep Antigravity 2.0 App & IDE extensions signed in
-agyctl agy --model claude-opus-5-5-high    # Auto-picks the account with the most 3P headroom
+agyctl push --all             # Publish quota metadata (zero OAuth tokens leave your machine)
+agyctl status --watch         # Live-refreshing dual-group dashboard across your machines
+agyctl lease acquire --group 3p --lane worker-1 --json
 ```
 
 ---
@@ -176,77 +166,36 @@ agyctl usage --all                 # Fleet-wide status view across all accounts
 agyctl usage --watch 15            # Auto-refreshing usage dashboard
 agyctl status --group 3p           # Focus pace and rate-limit filtering on Claude/GPT buckets
 agyctl status --json               # Versioned JSON (schema_version: 1) for scripts and widgets
-agyctl rate --minutes 30           # Per-account requests, 429s, quota exhaustions, and 503s
-agyctl whoami --json               # Active account, auth mode, app-auth state, and token TTL
-agyctl doctor --json               # Structured diagnostics across CLI, keyring, CA, and server
+agyctl rate --minutes 30           # Recent 429s and 503s from local `agy` CLI logs
+agyctl whoami --json               # Active account, auth mode, and token TTL
+agyctl doctor --json               # Structured diagnostics across CLI, keyring, profiles, and server
 ```
 
-### Bucket-Aware Launching, Pinning, and Automatic Recovery
+### Bucket-Aware Launching, Pinning, and Automatic Failover
 
 ```sh
-agyctl agy                                       # Auto-select least-loaded account for default model
-agyctl agy --model claude-opus-5-5-high          # Route using 3P (Claude/GPT) headroom
-agyctl agy --account ultra-2                     # Pin one lane via loopback relay without moving other sessions
-agyctl agy --allow-resets                        # Allow automatic failover to redeem an eligible banked reset
+agyctl agy                                       # Auto-select least-loaded local account for default model
+agyctl agy -- --model claude-opus-5-5-high       # Route using 3P (Claude/GPT) headroom
+agyctl agy --account ultra-2                     # Pin one lane in an isolated exec home (no keyring swap)
 agyctl agy --allow-overage                       # Allow Google One AI credit overages (useG1Credits: true)
 agyctl agy --allow-billing                       # Allow GCP Pay-As-You-Go or Gemini API key fallback
-agyctl exec --account ultra-2 -- python bot.py   # Pin an Antigravity Python SDK script or CLI tool
+agyctl exec --account ultra-2 -- agy -p "hi"     # Pin any child command to `ultra-2`'s isolated home
 agyctl acp --account ultra-1                     # Run `agy acp` pinned for Zed, JetBrains, or Xcode
 ```
 
-When the loopback relay detects a five-hour or weekly quota exhaustion during an unpinned `agyctl agy` session, `agyctl` excludes the exhausted alias, picks the next eligible account, and resumes the active session with `--conversation <ID>` and `--recovery-prompt`.
+When an unpinned `agyctl agy` session exits non-zero and `agy usage --json` confirms its pool is exhausted, `agyctl` excludes the exhausted alias, picks the next eligible local account, and resumes with `--conversation <ID>` and `--recovery-prompt`. Any OAuth token rotated by `agy` inside the isolated home is monotonically captured back to `~/.agyctl/profiles/<alias>.json`.
 
 ### Banked Quota Resets and AI Credits
 
 ```sh
 agyctl resets                          # List banked quota resets, buckets, and expiry across accounts
-agyctl resets --redeem ultra-1         # Redeem the soonest-expiring eligible reset for ultra-1
-agyctl reset ultra-1 -y                # Non-interactive shorthand (requires -y/--yes)
-agyctl reset ultra-1 --reset-id <ID>   # Target a specific banked reset ID
-agyctl resets --claim --within-days 3  # Claim resets lapsing within 3 days on exhausted accounts
+agyctl reset ultra-1                   # Launch unmodified `agy` for `ultra-1` to claim a reset in `/usage`
 agyctl credits                         # View AI credit balances and global useG1Credits setting
-```
-
-`agyctl` enforces four strict reset invariants:
-
-1. Never redeem a banked reset before at least one targeted bucket (`gemini-5h`, `gemini-weekly`, `3p-5h`, or `3p-weekly`) is exhausted and marked `claimable`.
-2. Spend the qualifying reset closest to expiry by default.
-3. Keep `--allow-resets` separate from `--allow-overage` and `--allow-billing`.
-4. Send a unique `requestId` idempotency key on every `POST /v1internal:claimBankedQuotaReset` request.
-
-### Pin Antigravity 2.0 App and IDE Extensions (`app-auth`)
-
-Antigravity CLI, Antigravity 2.0 App, and official IDE extensions (VS Code, JetBrains, Visual Studio, Zed, Xcode, Eclipse) read the same OS keyring slot (`service="gemini"`, `account="antigravity"`). `app-auth` keeps that slot stocked with short-lived access tokens leased from `agyctl-central` while leaving refresh tokens on the server:
-
-```sh
-agyctl app-auth enable --account ultra-1 --interval-secs 1800
-agyctl app-auth status
-agyctl app-auth refresh    # Trigger one immediate short-lived token refresh
-agyctl app-auth disable    # Unload launchd / systemd timer and clear app-auth config
-```
-
-### Swarm Leases and Teammate Loans
-
-Prevent parallel `/swarm`, `/teamwork`, `/boost`, or Herdr lanes from draining one five-hour bucket at once:
-
-```sh
-agyctl lease acquire --group 3p --lane worker-1 --ttl-minutes 30 --json
-agyctl lease list
-agyctl lease release <LEASE_ID>
-```
-
-Share spare capacity with teammates under borrower backoff rules (borrowers cannot overwrite accounts or redeem lender resets):
-
-```sh
-agyctl loans lend ultra-2 --to teammate@company.com --hours 24
-agyctl loans list
-agyctl loans end <LOAN_ID>
-agyctl loans audit
 ```
 
 ### Native Statusline Hook and Terminal Prompt
 
-`agyctl statusline` works both as an offline prompt segment and as an `agy` native `statusLine` command hook that passively caches live quota, plan tier, and cost telemetry every turn without extra API calls:
+`agyctl statusline` works both as an offline prompt segment and as an `agy` native `statusLine` command hook that passively caches live quota, plan tier, and cost telemetry every turn without extra calls:
 
 ```sh
 agyctl statusline --install --stack-with-default   # Register hook in ~/.gemini/antigravity-cli/settings.json
@@ -278,46 +227,38 @@ agyctl sync import ~/dotfiles/agy-config         # Restore onto another laptop o
 ```mermaid
 flowchart LR
     subgraph Machine["Developer Laptop / Linux Devbox"]
-        AGY["agy CLI / Antigravity 2.0 App / IDE / SDK"]
-        HOOK["statusLine Hook (passive quota ingest)"]
-        RELAY["agyctl relay (HTTPS_PROXY + AGY_CA_CERT)"]
         CTL["agyctl CLI"]
-        KEY["OS Keyring (gemini/antigravity) & SSH File Store"]
-        AGY -->|"Live quota JSON"| HOOK
-        HOOK --> CTL
-        AGY -->|"Google APIs (Bearer swapped in-flight)"| RELAY
-        CTL <-->|"Offline swap / app-auth refresh"| KEY
-        CTL -->|"Spawns & leases tokens"| RELAY
+        EXEC["Isolated Home (~/.agyctl/exec-homes/<alias>)\nReal antigravity-oauth-token + symlinked ~/.gemini & $HOME"]
+        AGY["Unmodified agy CLI"]
+        HOOK["statusLine Hook (passive quota ingest)"]
+        KEY["OS Keyring (gemini/antigravity)"]
+        CTL -->|"Provisions isolated HOME"| EXEC
+        EXEC --> AGY
+        AGY -->|"Live quota JSON"| HOOK --> CTL
+        CTL <-->|"Offline swap (`agyctl use`)"| KEY
     end
 
-    subgraph Server["agyctl-central (HA Account Server)"]
-        API["Axum API + Company SSO + Web Dashboard"]
-        OWN["Single Refresh Owner (PostgreSQL advisory leases)"]
-        VAULT["AES-256-GCM Encrypted Vault"]
+    subgraph Server["agyctl-central (Optional Metadata & Lease Coordinator)"]
+        API["Axum API + SSO + Web Dashboard\n(ZERO Google OAuth tokens stored)"]
         PG[("PostgreSQL HA")]
-        API --> OWN --> VAULT --> PG
+        API --> PG
     end
 
-    subgraph Google["Google Antigravity Backends"]
-        OAUTH["oauth2.googleapis.com"]
-        CC["daily-cloudcode-pa / cloudcode-pa.googleapis.com"]
-        ENT["businessaicode / aiplatform.googleapis.com"]
+    subgraph Google["Google Antigravity"]
+        GCP["Official Antigravity Service\n(Standard TLS directly from unmodified agy)"]
     end
 
-    CTL <-->|"Machine Token -> Short-lived Access Tokens"| API
-    OWN -->|"Refresh Tokens NEVER leave server"| OAUTH
-    OWN -->|"Dual-group Quota & Reset Polling"| CC
-    RELAY -->|"Direct Inference (code & tools stay local)"| CC
-    RELAY -->|"Direct Inference"| ENT
+    AGY -->|"Direct standard TLS"| GCP
+    CTL <-->|"Quota metadata & soft leases only"| API
 ```
 
-### Safety and Billing Guarantees
+### Safety and Compliance Guarantees
 
-- **Composite account identity.** Accounts are matched by `(google_sub, email, auth_method, gcp_project, gcp_location)` rather than alias alone. Proven identity conflicts are refused unconditionally; `--allow-adopt` applies only when neither side declares enough claims to compare.
-- **Monotonic token freshness.** Captured tokens are ordered by expiry so an older token copy never overwrites a fresher session.
-- **Refresh tokens stay off machines.** In account-server mode, `agyctl-central` strips `refresh_token` from every leased token and `app-auth` keyring payload.
-- **Strict scope on TLS interception.** The loopback relay terminates TLS only for allowlisted Google Antigravity API hostnames (`daily-cloudcode-pa.googleapis.com`, `cloudcode-pa.googleapis.com`, `aicode.googleapis.com`, `businessaicode*.googleapis.com`, `aiplatform*.googleapis.com`, `www.googleapis.com`) and tunnels every other host raw.
-- **Private storage by default.** Profile files, vault keys, relay CA keys, and connection credentials are written atomically (same-directory temp file, `sync_all`, rename) with `0600` / `0700` Unix permissions.
+- **Unmodified harness only.** All OAuth flows, token refreshes, inference traffic, and quota reads run inside the official unmodified `agy` binary over direct standard TLS.
+- **Zero credentials in `agyctl-central`.** The coordination server stores only quota snapshots, machine enrollments, audit logs, and soft leases — strictly isolated per authenticated user.
+- **Composite account identity.** Local profiles are matched by `(google_sub, email, auth_method, gcp_project, gcp_location)` rather than alias alone. Proven identity conflicts are refused unconditionally.
+- **Monotonic token freshness.** Captured rotated tokens are ordered by expiry so an older token copy never overwrites a fresher session.
+- **Private storage by default.** Profile files, session signing keys, and machine tokens are written atomically with `0600` / `0700` Unix permissions.
 
 ---
 
@@ -328,11 +269,11 @@ flowchart LR
 ### Local Development Server
 
 ```sh
-agyctl-central setup --key-file ./vault.key
+agyctl-central setup --key-file ./session.key
 AGYCTL_CENTRAL_STORE=file agyctl-central serve \
   --listen 127.0.0.1:8787 \
   --public-url http://127.0.0.1:8787 \
-  --key-file ./vault.key \
+  --key-file ./session.key \
   --state-file ./agyctl-state.json
 ```
 
@@ -340,7 +281,7 @@ Open `http://127.0.0.1:8787/` to view the built-in web dashboard, or check `GET 
 
 ### Production PostgreSQL HA
 
-Set `AGYCTL_CENTRAL_STORE=postgres` along with `DATABASE_URL` (or `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, and optional `AGYCTL_CENTRAL_DB_CA_FILE` for RDS CA bundles). Supply `AGYCTL_OAUTH_CLIENT_ID` and `AGYCTL_OAUTH_CLIENT_SECRET` via Kubernetes Secrets or ExternalSecrets so no OAuth credentials ever enter git.
+Set `AGYCTL_CENTRAL_STORE=postgres` along with `DATABASE_URL` (or `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, and optional `AGYCTL_CENTRAL_DB_CA_FILE` for RDS CA bundles).
 
 ```sh
 agyctl-central migrate
@@ -350,39 +291,8 @@ agyctl-central serve --listen 0.0.0.0:8787 --public-url https://agyctl.example.c
 Validate the included Kubernetes manifests locally:
 
 ```sh
-kustomize build deploy/k8s/overlays/staging
+kubectl kustomize deploy/k8s/overlays/staging >/dev/null
 ```
-
----
-
-## Troubleshooting
-
-- **Something looks wrong with auth, keyring, or server state?** Run `agyctl doctor` first. It checks the `agy` binary, OS keyring or SSH file store, relay CA, account server connectivity, `app-auth`, and `~/.gemini` disk usage, and prints `fix:` steps for any warning or error.
-- **Headless Linux or SSH machine has no D-Bus keyring?** `agyctl` automatically uses file-based token storage when `SSH_CONNECTION` or `AGYCTL_USE_FILE_KEYRING=1` is set, matching `agy`'s `composite_token_storage` behavior.
-- **Non-interactive CI or cron job refused an action?** Pass `--allow-resets`, `--allow-overage`, `--allow-billing`, or `-y` explicitly for the specific cost boundary you intend to authorize, and use `--json` on `usage`, `status`, `resets`, `credits`, `whoami`, `doctor`, and `rate`.
-- **Mistyped an alias?** `agyctl` prints Levenshtein typo suggestions automatically; run `agyctl list` to view every local, server, and borrowed account.
-
-<details>
-<summary>Local paths and environment variables</summary>
-
-| Path / Variable | Purpose |
-| --- | --- |
-| `~/.agyctl/profiles/<alias>.json` | Saved local profiles, composite identity, and encrypted/private token envelopes |
-| `~/.agyctl/login-homes/<alias>` | Isolated `HOME` used during `agyctl login` (`SSH_CONNECTION` file-token capture) |
-| `~/.agyctl/ca/relay-ca.pem` | Local Root CA passed to `agy` via `AGY_CA_CERT` |
-| `~/.agyctl/relay/evidence.jsonl` | Bounded sanitized relay telemetry (no tokens, prompts, or response bodies) |
-| `~/.agyctl/statusline.json` | Credential-free quota cache read by `agyctl statusline` |
-| `~/.agyctl/connection.json` | Enrolled `agyctl-central` server URL and machine bearer token |
-| `~/.agyctl/app-auth.json` | Active `app-auth` alias and refresh schedule for Antigravity 2.0 App and IDEs |
-| `AGYCTL_HOME` | Override `~/.agyctl` (useful for tests or isolated environments) |
-| `AGYCTL_GEMINI_HOME` | Override `~/.gemini` |
-| `AGYCTL_PINNED_ALIAS` | Exported to pinned child processes so automatic recovery excludes that account |
-| `AGYCTL_USE_FILE_KEYRING` | Set to `1` to prefer SSH/headless file token storage over OS keyring |
-| `AGYCTL_OAUTH_CLIENT_ID` / `_SECRET` | Operator-supplied Google OAuth client credentials for `agyctl-central` token refresh |
-| `AGYCTL_CENTRAL_STORE` | Account server backend: `postgres` (default), `file`, or `memory` |
-| `NO_COLOR` | Any non-empty value disables ANSI colors |
-
-</details>
 
 ---
 
@@ -393,32 +303,25 @@ kustomize build deploy/k8s/overlays/staging
 | **Quickstart and Guidance** | `quickstart` (`guide`, `migrate\|add\|usage\|launch\|server\|agents`, `--json`), `doctor` (`--json`) |
 | **Daily and Launching** | `agy`, `usage` (`--account`, `--all`, `--watch`, `--json`), `status` (`--watch`, `--json`, `--group`), `use` (`--history`), `switch`, `whoami` |
 | **Accounts and Profiles** | `list` (`--json`), `login`, `save` (`import`), `rename`, `label`, `remove` |
-| **Resets and Credits** | `resets` (`--redeem`, `--claim`, `--within-days`, `--json`), `reset` (`--reset-id`, `-y`), `credits` (`--json`) |
-| **Relay, Exec, and Telemetry** | `relay` (`start`, `ca-path`, `inspect`), `exec`, `acp`, `rate` (`--json`), `statusline` (`--install`, `--ingest`) |
-| **Account Server and Team** | `connect`, `disconnect`, `migrate` (`[alias]`, `--all`, `--remove-local`), `devices` (`--json`), `loans` (`lend`, `list --json`, `end`, `audit --json`), `lease` (`acquire`, `list`, `release`), `app-auth` (`enable`, `status`, `refresh`, `disable`) |
+| **Resets and Credits** | `resets` (`--json`), `reset`, `credits` (`--json`) |
+| **Isolated Exec and Telemetry** | `exec`, `acp`, `rate` (`--json`), `statusline` (`--install`, `--ingest`) |
+| **Multi-Machine Coordination** | `connect`, `disconnect`, `push` (`[alias]`, `--all`), `devices` (`--json`), `audit` (`--json`), `lease` (`acquire`, `list`, `release`) |
 | **Maintenance and Tooling** | `state cap` (`--json`), `sync` (`export`, `import`), `completions` |
 
 Run `agyctl --help` or `agyctl <command> --help` for full flags and defaults.
 
 ---
 
-## Documentation and Contributing
-
-- [Glossary](GLOSSARY.md) — Canonical domain terms (`company user`, `account server`, `refresh owner`, `quota group`, `relay`, `app-auth`, `lease`, `loan`)
-- [Coding Standards](CODING_STANDARDS.md) — Deep-module design, typed error boundaries, and review rules
-- [Contributing Guide](CONTRIBUTING.md) — PR workflow, validation gates, and Remotion video rendering
-- [Security Policy](SECURITY.md) — Vulnerability reporting and vault/relay security model
-- [Architecture Decision Record 0001](docs/adr/0001-agyctl-architecture.md) — Protocol research and isolation design
-- [AGENTS.md](AGENTS.md) — Repository map and invariants for contributors and coding agents
+## Contributing
 
 Before opening a pull request, run all local checks:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo check --no-default-features --bins --tests
-kustomize build deploy/k8s/overlays/staging >/dev/null
+kubectl kustomize deploy/k8s/overlays/staging >/dev/null
 ```
 
 ## License

@@ -13,15 +13,16 @@ use comfy_table::{Cell, Table, presets::UTF8_FULL};
 use crate::alias_suggest::format_unknown_alias;
 use crate::auth::identity::AccountIdentity;
 use crate::auth::keyring::{KeyringBackend, SystemKeyring};
-use crate::auth::oauth::{GOOGLE_USERINFO_ENDPOINT, fetch_userinfo};
 use crate::commands::load_all_candidates;
-use crate::config::{AppPaths, ensure_private_dir};
-use crate::quota::fetch::fetch_active_via_agy_cli;
+use crate::config::AppPaths;
+use crate::isolated_home::provision_login_home;
+use crate::quota::fetch::{fetch_active_via_agy_cli, fetch_profile_via_isolated_agy};
 use crate::quota::status_json::{SCHEMA_VERSION, WhoamiDocument};
 use crate::quota::{QuotaDemand, SelectionPolicy, select_best_account};
 use crate::store::{ActiveSource, PlanTier, ProfileStore, SaveOptions};
 
 /// Capture the currently active OS keyring / SSH file session into `~/.agyctl/profiles/`.
+/// Never calls Google OAuth APIs directly; plan tier is read via unmodified `agy usage --json`.
 pub async fn run_save(
     paths: &AppPaths,
     alias: Option<&str>,
@@ -33,22 +34,16 @@ pub async fn run_save(
         "could not read active Antigravity login from keyring; sign in with `agy` first",
     )?;
 
-    let http = reqwest::Client::new();
-    let userinfo = fetch_userinfo(
-        &http,
-        GOOGLE_USERINFO_ENDPOINT,
-        &envelope.token.access_token,
-    )
-    .await
-    .ok();
-
-    let email = userinfo.as_ref().and_then(|u| u.email.clone()).or_else(|| {
-        (!envelope.id_token_email.trim().is_empty()).then(|| envelope.id_token_email.clone())
-    });
+    let email =
+        (!envelope.id_token_email.trim().is_empty()).then(|| envelope.id_token_email.clone());
+    let domain = email
+        .as_deref()
+        .and_then(|e| e.split('@').nth(1))
+        .map(str::to_string);
     let identity = AccountIdentity::new(
-        userinfo.as_ref().and_then(|u| u.id.clone()),
+        None,
         email.clone(),
-        userinfo.as_ref().and_then(|u| u.hd.clone()),
+        domain,
         envelope.parsed_auth_method(),
         None,
         None,
@@ -61,8 +56,10 @@ pub async fn run_save(
             "could not infer alias from email; pass an explicit alias: `agyctl save <alias>`",
         )?;
 
-    let tier = fetch_active_via_agy_cli()
-        .map(|s| s.plan_tier)
+    let live_snap = fetch_active_via_agy_cli().ok();
+    let tier = live_snap
+        .as_ref()
+        .map(|s| s.plan_tier.clone())
         .unwrap_or(PlanTier::Unknown);
 
     let store = ProfileStore::new(paths.clone());
@@ -80,12 +77,37 @@ pub async fn run_save(
 
     store.set_active_pointer(&saved.alias, ActiveSource::Local, "save")?;
     println!("Saved local profile `{}` ({})", saved.alias, saved.identity);
+
+    // Best-effort metadata-only sync to `agyctl-central` if connected (zero OAuth tokens).
+    #[cfg(feature = "central")]
+    if let Ok(Some(conn)) = crate::central::client::ServerConnection::load(paths) {
+        let client = crate::central::client::CentralClient::from_connection(&conn);
+        let snap = live_snap.unwrap_or_default();
+        if client
+            .sync_account(
+                &saved.alias,
+                saved.label.clone(),
+                saved.identity.clone(),
+                saved.plan_tier.clone(),
+                snap,
+                allow_adopt,
+            )
+            .await
+            .is_ok()
+        {
+            println!(
+                "Synced quota metadata for `{}` -> {} (credentials stayed local)",
+                saved.alias, conn.server_url
+            );
+        }
+    }
+
     Ok(())
 }
 
-/// Sign in via an isolated login home (`~/.agyctl/login-homes/<alias>`) using `SSH_CONNECTION`
-/// file-based token storage (never clobbering the user's live keyring), then capture the profile
-/// (locally or uploaded to `agyctl-central` when connected unless `--local` is set).
+/// Sign in via an isolated login home (`~/.agyctl/login-homes/<alias>`) using unmodified `agy`
+/// and `SSH_CONNECTION` file-based token storage (never clobbering the user's live keyring).
+/// Saves the profile locally and optionally syncs metadata (zero tokens!) to `agyctl-central`.
 pub async fn run_login(
     paths: &AppPaths,
     alias: &str,
@@ -93,26 +115,17 @@ pub async fn run_login(
     allow_adopt: bool,
     local_only: bool,
 ) -> Result<()> {
-    let login_home = paths.login_homes_dir().join(alias);
-    ensure_private_dir(&login_home)?;
-    let token_file = login_home
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("oauth_token.json");
+    let login_home = provision_login_home(paths, alias)?;
 
-    println!("Launching isolated Antigravity sign-in for `{alias}`...");
+    println!("Launching unmodified `agy` in isolated login home for `{alias}`...");
     println!(
-        "(Using isolated login home {} — your live keyring will not be touched.)",
-        login_home.display()
+        "(Using {} — your live OS keyring will not be touched.)",
+        login_home.home_dir.display()
     );
 
-    // Setting `HOME` + `SSH_CONNECTION` forces `agy`'s `composite_token_storage.go` to use
-    // file-based token storage inside `login_home`, completely isolating the login!
-    let status = Command::new("agy")
-        .env("HOME", &login_home)
-        .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
-        .status()
-        .context("failed to spawn `agy` for login")?;
+    let mut cmd = Command::new("agy");
+    login_home.apply_env(&mut cmd);
+    let status = cmd.status().context("failed to spawn `agy` for login")?;
 
     if !status.success() {
         bail!(
@@ -121,73 +134,77 @@ pub async fn run_login(
         );
     }
 
-    let isolated_keyring = SystemKeyring::file_only(token_file);
+    let isolated_keyring = SystemKeyring::file_only(login_home.token_file.clone());
     let envelope = isolated_keyring.read_active().context(
-        "could not locate captured token in isolated login home; if you signed in interactively, run `agyctl save <alias>`",
+        "could not locate `antigravity-oauth-token` in isolated login home; complete sign-in inside `agy` and try again",
     )?;
 
-    let http = reqwest::Client::new();
-    let userinfo = fetch_userinfo(
-        &http,
-        GOOGLE_USERINFO_ENDPOINT,
-        &envelope.token.access_token,
-    )
-    .await
-    .ok();
-    let email = userinfo
-        .as_ref()
-        .and_then(|u| u.email.clone())
-        .or_else(|| (!envelope.id_token_email.is_empty()).then(|| envelope.id_token_email.clone()));
+    let email =
+        (!envelope.id_token_email.trim().is_empty()).then(|| envelope.id_token_email.clone());
+    let domain = email
+        .as_deref()
+        .and_then(|e| e.split('@').nth(1))
+        .map(str::to_string);
     let identity = AccountIdentity::new(
-        userinfo.as_ref().and_then(|u| u.id.clone()),
+        None,
         email,
-        userinfo.as_ref().and_then(|u| u.hd.clone()),
+        domain,
         envelope.parsed_auth_method(),
         None,
         None,
     );
 
-    #[cfg(feature = "central")]
-    if !local_only && let Ok(Some(conn)) = crate::central::client::ServerConnection::load(paths) {
-        let client = crate::central::client::CentralClient::from_connection(&conn);
-        let summary = client
-            .upsert_account(
-                alias,
-                label,
-                identity,
-                PlanTier::Unknown,
-                envelope,
-                allow_adopt,
-            )
-            .await?;
-        println!(
-            "Uploaded server account `{}` ({}) to {}",
-            summary.alias, summary.identity, conn.server_url
-        );
-        return Ok(());
-    }
-
-    #[cfg(not(feature = "central"))]
-    let _ = local_only;
+    let live_snap = fetch_profile_via_isolated_agy(paths, alias, &envelope, false).ok();
+    let tier = live_snap
+        .as_ref()
+        .map(|s| s.plan_tier.clone())
+        .unwrap_or(PlanTier::Unknown);
 
     let store = ProfileStore::new(paths.clone());
     let saved = store.save_profile(
         alias,
         label,
         identity,
-        PlanTier::Unknown,
+        tier,
         envelope,
         SaveOptions {
             allow_adopt,
             redirect_existing: true,
         },
     )?;
-    println!("Saved profile `{}` ({})", saved.alias, saved.identity);
+    println!("Saved local profile `{}` ({})", saved.alias, saved.identity);
+
+    #[cfg(feature = "central")]
+    if !local_only && let Ok(Some(conn)) = crate::central::client::ServerConnection::load(paths) {
+        let client = crate::central::client::CentralClient::from_connection(&conn);
+        let snap = live_snap.unwrap_or_default();
+        if client
+            .sync_account(
+                &saved.alias,
+                saved.label.clone(),
+                saved.identity.clone(),
+                saved.plan_tier.clone(),
+                snap,
+                allow_adopt,
+            )
+            .await
+            .is_ok()
+        {
+            println!(
+                "Synced metadata for `{}` -> {} (credentials stay local)",
+                saved.alias, conn.server_url
+            );
+        }
+    }
+
+    #[cfg(not(feature = "central"))]
+    let _ = local_only;
+
     Ok(())
 }
 
 /// Offline swap of the active OS keyring slot (`service="gemini"`, `account="antigravity"`),
-/// or print switch history (`--history`).
+/// or print switch history (`--history`). Zero network calls when an alias is given.
 pub async fn run_use(
     paths: &AppPaths,
     alias: Option<&str>,
@@ -195,7 +212,6 @@ pub async fn run_use(
     json: bool,
     allow_billing: bool,
     allow_overage: bool,
-    allow_resets: bool,
 ) -> Result<()> {
     let store = ProfileStore::new(paths.clone());
 
@@ -224,37 +240,25 @@ pub async fn run_use(
     let target_alias = if let Some(a) = alias {
         a.to_string()
     } else {
-        let candidates = load_all_candidates(paths, true).await?;
+        let candidates: Vec<_> = load_all_candidates(paths, true)
+            .await?
+            .into_iter()
+            .filter(|c| c.source == ActiveSource::Local)
+            .collect();
         let outcome = select_best_account(
             &candidates,
             &SelectionPolicy {
                 demand: QuotaDemand::GeminiOnly,
                 allow_billing,
                 allow_overage,
-                allow_resets,
+                allow_resets: false,
                 exclude_aliases: Vec::new(),
             },
         )?;
         println!("Auto-selected `{}` ({})", outcome.alias, outcome.reason);
-        if let Some(reset_id) = &outcome.redeem_reset_id {
-            let proj = candidates
-                .iter()
-                .find(|c| c.alias == outcome.alias)
-                .and_then(|c| c.snapshot.cloudaicompanion_project.as_deref());
-            crate::commands::resets::execute_reset_claim(
-                paths,
-                &outcome.alias,
-                outcome.source,
-                reset_id,
-                proj,
-            )
-            .await?;
-            println!("Redeemed banked reset `{reset_id}` on `{}`.", outcome.alias);
-        }
         outcome.alias
     };
 
-    // Prefer local offline swap first (zero network calls!).
     if store.get(&target_alias).is_ok() {
         let prof = store.switch_active_offline(&target_alias, &keyring, "use")?;
         println!(
@@ -264,40 +268,33 @@ pub async fn run_use(
         return Ok(());
     }
 
-    // Otherwise check account server (short-lived access-only token written to keyring).
-    #[cfg(feature = "central")]
-    if let Ok(Some(conn)) = crate::central::client::ServerConnection::load(paths) {
-        let client = crate::central::client::CentralClient::from_connection(&conn);
-        let access_only = client.lease_token(&target_alias).await?.access_only();
-        keyring.write_active(&access_only)?;
-        store.set_active_pointer(&target_alias, ActiveSource::Server, "use-server")?;
-        println!(
-            "Switched active Antigravity account to `{target_alias}` [server short-lived token]"
-        );
-        return Ok(());
-    }
-
     let known: Vec<String> = store.list()?.into_iter().map(|p| p.alias).collect();
-    bail!("{}", format_unknown_alias(&target_alias, &known));
+    bail!(
+        "{}\nNote: `agyctl use` only switches local profiles (OAuth tokens stay local on each machine). Sign in locally with `agyctl login {target_alias}`.",
+        format_unknown_alias(&target_alias, &known)
+    );
 }
 
-/// Interactive fuzzy picker across all local and server accounts.
+/// Interactive fuzzy picker across local accounts.
 pub async fn run_switch(paths: &AppPaths) -> Result<()> {
     if !std::io::stdin().is_terminal() {
         bail!("`agyctl switch` requires an interactive terminal (use `agyctl use <alias>`)");
     }
-    let candidates = load_all_candidates(paths, false).await?;
+    let candidates: Vec<_> = load_all_candidates(paths, false)
+        .await?
+        .into_iter()
+        .filter(|c| c.source == ActiveSource::Local)
+        .collect();
     if candidates.is_empty() {
-        bail!("no accounts available; run `agyctl login <alias>` or `agyctl save`");
+        bail!("no local accounts available; run `agyctl login <alias>` or `agyctl save`");
     }
     let items: Vec<String> = candidates
         .iter()
         .map(|c| {
             format!(
-                "{:<18} {:<10} {:<10} {}",
+                "{:<18} {:<10} {}",
                 c.alias,
                 c.plan_tier.display_name(),
-                format!("{:?}", c.source).to_ascii_lowercase(),
                 c.email.as_deref().unwrap_or("-")
             )
         })
@@ -310,22 +307,15 @@ pub async fn run_switch(paths: &AppPaths) -> Result<()> {
         .interact()?;
 
     let chosen = &candidates[selection].alias;
-    run_use(paths, Some(chosen), None, false, false, false, false).await
+    run_use(paths, Some(chosen), None, false, false, false).await
 }
 
-/// Show current active account, source, app-auth state, and token lifetime.
+/// Show current active account, source, and token lifetime.
 pub fn run_whoami(paths: &AppPaths, json: bool) -> Result<()> {
     let store = ProfileStore::new(paths.clone());
     let keyring = SystemKeyring::new(&paths.gemini_dir);
     let ptr = store.read_active_pointer().ok().flatten();
     let live = keyring.read_active().ok();
-
-    #[cfg(feature = "central")]
-    let app_auth = crate::central::app_auth::AppAuthConfig::load(paths)
-        .ok()
-        .flatten();
-    #[cfg(not(feature = "central"))]
-    let app_auth: Option<()> = None;
 
     let alias = live
         .as_ref()
@@ -347,7 +337,6 @@ pub fn run_whoami(paths: &AppPaths, json: bool) -> Result<()> {
         email: email.clone(),
         auth_method: auth_method.clone(),
         source: ptr.as_ref().map(|p| p.source),
-        app_auth_enabled: app_auth.is_some(),
         token_remaining_minutes: remaining_mins,
         keyring_backend: keyring.backend_label().to_string(),
     };
@@ -360,15 +349,10 @@ pub fn run_whoami(paths: &AppPaths, json: bool) -> Result<()> {
     let who = alias
         .or(email)
         .unwrap_or_else(|| "<not signed in>".to_string());
-    let mode = if doc.app_auth_enabled {
-        "app-auth"
-    } else {
-        match doc.source {
-            Some(ActiveSource::Server) => "server",
-            Some(ActiveSource::Borrowed) => "borrowed",
-            Some(ActiveSource::Local) => "local",
-            None => "unmanaged",
-        }
+    let mode = match doc.source {
+        Some(ActiveSource::Server) => "synced",
+        Some(ActiveSource::Local) => "local",
+        None => "unmanaged",
     };
     let expiry_note = match remaining_mins {
         Some(m) if m > 0 => format!("token expires in {m} min"),
@@ -382,7 +366,7 @@ pub fn run_whoami(paths: &AppPaths, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// List all local, server, and borrowed accounts.
+/// List all local and synced remote-metadata accounts.
 pub async fn run_list(paths: &AppPaths, json: bool) -> Result<()> {
     let candidates = load_all_candidates(paths, false).await?;
     if json {
@@ -396,6 +380,7 @@ pub async fn run_list(paths: &AppPaths, json: bool) -> Result<()> {
                     "plan_tier": c.plan_tier,
                     "auth_method": c.auth_method,
                     "source": c.source,
+                    "reported_by_machine": c.reported_by_machine,
                 })
             })
             .collect();
@@ -418,13 +403,20 @@ pub async fn run_list(paths: &AppPaths, json: bool) -> Result<()> {
         .load_preset(UTF8_FULL)
         .set_header(vec!["Alias", "Email", "Plan", "Auth", "Label", "Source"]);
     for c in candidates {
+        let src_label = match c.source {
+            ActiveSource::Local => "local".to_string(),
+            ActiveSource::Server => match &c.reported_by_machine {
+                Some(m) => format!("remote ({m})"),
+                None => "remote".to_string(),
+            },
+        };
         table.add_row(vec![
             Cell::new(c.alias),
             Cell::new(c.email.unwrap_or_else(|| "-".to_string())),
             Cell::new(c.plan_tier.display_name()),
             Cell::new(c.auth_method.display_name()),
             Cell::new(c.label.unwrap_or_else(|| "-".to_string())),
-            Cell::new(format!("{:?}", c.source).to_ascii_lowercase()),
+            Cell::new(src_label),
         ]);
     }
     println!("{table}");
@@ -433,53 +425,71 @@ pub async fn run_list(paths: &AppPaths, json: bool) -> Result<()> {
 
 pub async fn run_label(paths: &AppPaths, alias: &str, text: Option<String>) -> Result<()> {
     let store = ProfileStore::new(paths.clone());
+    let mut updated = false;
     if store.get(alias).is_ok() {
         store.set_label(alias, text.clone())?;
         println!("Updated label on local profile `{alias}`.");
-        return Ok(());
+        updated = true;
     }
     #[cfg(feature = "central")]
     if let Ok(Some(conn)) = crate::central::client::ServerConnection::load(paths) {
         let client = crate::central::client::CentralClient::from_connection(&conn);
-        client.label_account(alias, text).await?;
-        println!("Updated label on server account `{alias}`.");
-        return Ok(());
+        if client.label_account(alias, text).await.is_ok() {
+            println!("Updated label on synced metadata `{alias}`.");
+            updated = true;
+        }
     }
-    bail!("account `{alias}` not found");
+    if !updated {
+        bail!("account `{alias}` not found");
+    }
+    Ok(())
 }
 
 pub async fn run_rename(paths: &AppPaths, old: &str, new: &str) -> Result<()> {
     let store = ProfileStore::new(paths.clone());
+    let mut updated = false;
     if store.get(old).is_ok() {
         store.rename(old, new)?;
         println!("Renamed local profile `{old}` -> `{new}`.");
-        return Ok(());
+        updated = true;
     }
     #[cfg(feature = "central")]
     if let Ok(Some(conn)) = crate::central::client::ServerConnection::load(paths) {
         let client = crate::central::client::CentralClient::from_connection(&conn);
-        client.rename_account(old, new).await?;
-        println!("Renamed server account `{old}` -> `{new}`.");
-        return Ok(());
+        if client.rename_account(old, new).await.is_ok() {
+            println!("Renamed synced metadata `{old}` -> `{new}`.");
+            updated = true;
+        }
     }
-    bail!("account `{old}` not found");
+    if !updated {
+        bail!("account `{old}` not found");
+    }
+    Ok(())
 }
 
 pub async fn run_remove(paths: &AppPaths, alias: &str) -> Result<()> {
     let store = ProfileStore::new(paths.clone());
+    let mut removed = false;
     if store.get(alias).is_ok() {
         store.remove(alias)?;
         println!("Removed local profile `{alias}`.");
-        return Ok(());
+        removed = true;
     }
     #[cfg(feature = "central")]
     if let Ok(Some(conn)) = crate::central::client::ServerConnection::load(paths) {
         let client = crate::central::client::CentralClient::from_connection(&conn);
-        client.delete_account(alias).await?;
-        println!("Removed server account `{alias}`.");
-        return Ok(());
+        if client.delete_account(alias).await.is_ok() {
+            println!(
+                "Removed synced metadata `{alias}` from {}.",
+                conn.server_url
+            );
+            removed = true;
+        }
     }
-    bail!("account `{alias}` not found");
+    if !removed {
+        bail!("account `{alias}` not found");
+    }
+    Ok(())
 }
 
 /// Show AI credit balances and overage guard status across all accounts.

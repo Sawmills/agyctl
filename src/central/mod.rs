@@ -1,9 +1,11 @@
-//! `agyctl-central` HA account server, client, vault, loans, swarm leases, and `app-auth`.
+//! `agyctl-central` metadata & coordination server, HTTP client, SSO, and swarm soft-leases.
+//!
+//! `agyctl-central` stores **zero Google OAuth tokens**. Each machine authenticates locally using
+//! the unmodified `agy` CLI and syncs only non-secret account metadata, dual-pool quota snapshots,
+//! banked reset counts, and swarm soft-leases.
 
-pub mod app_auth;
 pub mod client;
 pub mod dashboard;
-pub mod owner;
 pub mod server;
 pub mod sso;
 pub mod storage;

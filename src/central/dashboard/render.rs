@@ -1,15 +1,15 @@
 //! Pure HTML rendering for the `agyctl-central` operational dashboard.
 //!
-//! Calm, minimal, high-signal layout inspired by `claudectl` and `codexctl`, tailored for
-//! Antigravity's dual-pool quotas (`Gemini` + `Claude/GPT 3P`), AI credits, banked resets,
-//! teammate loans, and swarm soft leases. Never reads or renders secret vault fields.
+//! Calm, minimal, high-signal layout tailored for Antigravity's dual-pool quotas
+//! (`Gemini` + `Claude/GPT 3P`), AI credits, banked resets, and swarm soft leases.
+//! Metadata-only coordinator: stores zero Google OAuth credentials.
 
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Utc};
 
 use crate::central::dashboard::{DashboardContext, DashboardSnapshot};
-use crate::central::storage::{LoanRecord, MachineRecord, ServerAccountRecord, SoftLeaseRecord};
+use crate::central::storage::{MachineRecord, ServerAccountRecord, SoftLeaseRecord};
 use crate::quota::{BankedReset, QuotaBucket, QuotaDemand, QuotaGroup};
 use crate::store::PlanTier;
 
@@ -65,7 +65,7 @@ pub(super) fn render_root_fragment(
     let enroll_html = render_enroll_banner(ctx);
 
     if snap.accounts.is_empty() {
-        let onboarding = render_onboarding_hero(snap.public_url, ctx.browser_add_enabled);
+        let onboarding = render_onboarding_hero(snap.public_url);
         let machines_if_any = if snap.machines.is_empty() {
             String::new()
         } else {
@@ -79,7 +79,7 @@ pub(super) fn render_root_fragment(
 {machines_if_any}
 <footer class="dash-footer">
   <span>agyctl-central · {}</span>
-  <span>Refresh tokens stay sealed in server vault</span>
+  <span>Metadata &amp; soft-lease coordinator · zero Google OAuth tokens stored</span>
 </footer>
 </div></main>"#,
             escape_html(snap.store_mode),
@@ -92,7 +92,7 @@ pub(super) fn render_root_fragment(
 
     let hero_html = render_recommendation_hero(snap, best_both, best_gemini, best_3p, now);
     let connect_drawer_html = render_connect_drawer(snap.public_url);
-    let attention_html = render_attention_strip(snap, ctx, now);
+    let attention_html = render_attention_strip(snap, now);
     let accounts_html = render_accounts_section(snap, ctx, best_both, now);
     let fleet_html = render_fleet_section(snap, ctx, now);
 
@@ -107,7 +107,7 @@ pub(super) fn render_root_fragment(
 {fleet_html}
 <footer class="dash-footer">
   <span>agyctl-central · {} · refreshes every 60s</span>
-  <span>Refresh tokens stay sealed in server vault</span>
+  <span>Metadata &amp; soft-lease coordinator · zero Google OAuth tokens stored</span>
 </footer>
 </div></main>"#,
         escape_html(snap.store_mode),
@@ -166,41 +166,37 @@ fn render_enroll_banner(ctx: &DashboardContext<'_>) -> String {
     )
 }
 
-fn render_onboarding_hero(public_url: &str, browser_add_enabled: bool) -> String {
+fn render_onboarding_hero(public_url: &str) -> String {
     let server = if public_url.is_empty() {
         "https://agyctl.ue1.staging.plat.sm-svc.com"
     } else {
         public_url
     };
     let connect_cmd = format!("agyctl connect --server {}", shell_quote(server));
-    let browser_cta = if browser_add_enabled {
-        r#"<div class="onboard-cta">
-    <a class="btn primary" href="/accounts/add">Add account</a>
-    <span class="onboard-divider">or connect a machine from your terminal below</span>
-  </div>"#
-    } else {
-        ""
-    };
     format!(
         r#"<section class="panel onboarding" aria-labelledby="onboard-title">
   <div>
-    <h1 id="onboard-title">No server accounts yet</h1>
-    <p class="onboarding-lede">Add a Google Antigravity account directly here, or connect a machine and migrate your local profiles. Refresh tokens stay sealed in this server's vault.</p>
+    <h1 id="onboard-title">No synced accounts yet</h1>
+    <p class="onboarding-lede">Connect a workstation and sync quota metadata from unmodified <code>agy</code>. Google OAuth credentials stay strictly local on each machine.</p>
   </div>
-  {browser_cta}
   <div class="onboard-steps">
     <div class="onboard-step">
       <div class="onboard-step-label">1. Connect your machine <span>(opens browser to approve)</span></div>
       {}
     </div>
     <div class="onboard-step">
-      <div class="onboard-step-label">2. Upload existing accounts <span>(or run <code>agyctl login &lt;alias&gt;</code>)</span></div>
+      <div class="onboard-step-label">2. Sign in locally via unmodified <code>agy</code> <span>(or <code>agyctl save &lt;alias&gt;</code>)</span></div>
+      {}
+    </div>
+    <div class="onboard-step">
+      <div class="onboard-step-label">3. Publish quota metadata to this dashboard</div>
       {}
     </div>
   </div>
 </section>"#,
-        render_command("cmd-onboard-connect", &connect_cmd, !browser_add_enabled),
-        render_command("cmd-onboard-migrate", "agyctl migrate", false),
+        render_command("cmd-onboard-connect", &connect_cmd, true),
+        render_command("cmd-onboard-login", "agyctl login personal", false),
+        render_command("cmd-onboard-sync", "agyctl status", false),
     )
 }
 
@@ -343,11 +339,7 @@ fn render_demand_panel(
   </div>
 </div>"#,
             escape_html(demand.display_name()),
-            render_command(
-                &format!("cmd-status-{key}"),
-                "agyctl status --refresh",
-                true
-            ),
+            render_command(&format!("cmd-status-{key}"), "agyctl status", true),
         );
     };
 
@@ -361,7 +353,7 @@ fn render_demand_panel(
         String::new()
     };
     let tier_badge = render_tier_badge(&acc.plan_tier);
-    let use_cmd = format!("agyctl use {}", shell_quote(&acc.alias));
+    let launch_cmd = format!("agyctl agy --account {}", shell_quote(&acc.alias));
 
     let g_pct = acc
         .quota
@@ -373,7 +365,7 @@ fn render_demand_panel(
         .map(|v| (v * 100.0).round() as u8);
 
     let metrics_html = if g_pct.is_none() && tp_pct.is_none() {
-        r#"<div class="hero-meta"><span>Live quota not observed yet — click <strong>Refresh</strong> below to pull limits from Google.</span></div>"#.to_string()
+        r#"<div class="hero-meta"><span>Quota not synced yet — run <code>agyctl status</code> on a connected machine.</span></div>"#.to_string()
     } else {
         format!(
             r#"<div class="hero-metrics">{}{}</div>"#,
@@ -402,12 +394,12 @@ fn render_demand_panel(
     </div>
     <div class="hero-side">
       {}
-      <span class="command-hint">Switches active account with a vault-leased access token.</span>
+      <span class="command-hint">Runs unmodified agy in an isolated local home (tokens stay local).</span>
     </div>
   </div>
 </div>"#,
         escape_html(name),
-        render_command(&format!("cmd-use-{key}"), &use_cmd, true),
+        render_command(&format!("cmd-use-{key}"), &launch_cmd, true),
     )
 }
 
@@ -438,26 +430,17 @@ fn render_hero_pool(label: &str, pct: Option<u8>, pool_class: &str) -> String {
     }
 }
 
-/// Only renders when there is an actionable exception (exhausted bucket, expiring reset, or expiring loan).
-fn render_attention_strip(
-    snap: &DashboardSnapshot<'_>,
-    ctx: &DashboardContext<'_>,
-    now: DateTime<Utc>,
-) -> String {
-    let viewer = ctx.signed_in_user;
+/// Only renders when there is an actionable exception (exhausted bucket or expiring reset).
+fn render_attention_strip(snap: &DashboardSnapshot<'_>, now: DateTime<Utc>) -> String {
     let mut items = Vec::new();
 
     for acc in snap.accounts {
-        let is_owner = viewer.is_none_or(|u| u.eq_ignore_ascii_case(&acc.owner_user));
         if acc.quota.is_any_exhausted() {
-            let action = if is_owner && let Ok(reset) = acc.quota.select_claimable_reset(None) {
-                let lbl = reset.display_label.as_deref().unwrap_or(&reset.reset_id);
+            let action = if acc.quota.select_claimable_reset(None).is_ok() {
+                let reset_cmd = format!("agyctl reset {}", shell_quote(&acc.alias));
                 format!(
-                    r#"<form method="post" action="/ui/accounts/reset"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="alias" value="{}"><input type="hidden" name="reset_id" value="{}"><button class="btn xs accent" type="submit">Apply reset ({})</button></form>"#,
-                    escape_html(ctx.csrf_token),
-                    escape_html(&acc.alias),
-                    escape_html(&reset.reset_id),
-                    escape_html(lbl),
+                    r#"<button class="btn xs accent" type="button" data-copy-text="{}">Copy reset cmd</button>"#,
+                    escape_html(&reset_cmd),
                 )
             } else {
                 String::new()
@@ -486,23 +469,6 @@ fn render_attention_strip(
         }
     }
 
-    for loan in snap.loans {
-        if loan.ended_at.is_none() && loan.expires_at > now {
-            let rem_mins = (loan.expires_at - now).num_minutes();
-            if rem_mins <= 360 {
-                items.push(format!(
-                    r#"<div class="attention-strip"><span>Loan <strong>{}</strong> ({} → {}) expires {}.</span><form method="post" action="/ui/loans/end"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="id" value="{}"><button class="btn xs" type="submit">End Loan</button></form></div>"#,
-                    escape_html(&loan.alias),
-                    escape_html(&loan.lender_user),
-                    escape_html(&loan.borrower_user),
-                    format_until(loan.expires_at, now),
-                    escape_html(ctx.csrf_token),
-                    escape_html(&loan.id),
-                ));
-            }
-        }
-    }
-
     if items.is_empty() {
         return String::new();
     }
@@ -515,7 +481,6 @@ fn render_accounts_section(
     best_both: Option<&ServerAccountRecord>,
     now: DateTime<Utc>,
 ) -> String {
-    let viewer = ctx.signed_in_user;
     let mut ordered: Vec<&ServerAccountRecord> = snap.accounts.iter().collect();
     ordered.sort_by(|a, b| {
         let a_best = best_both.is_some_and(|p| p.id == a.id);
@@ -531,7 +496,6 @@ fn render_accounts_section(
     let mut rows = String::new();
     for acc in ordered {
         let is_best = best_both.is_some_and(|p| p.id == acc.id);
-        let is_borrowed = viewer.is_some_and(|u| !u.eq_ignore_ascii_case(&acc.owner_user));
         let (sev, state_label) = account_state(acc, now);
         let active_leases = count_leases_for(snap.leases, &acc.id);
         let email = acc.identity.email.as_deref().unwrap_or("");
@@ -542,20 +506,19 @@ fn render_accounts_section(
         } else {
             ""
         };
-        let borrowed_badge = if is_borrowed {
-            format!(
-                r#"<span class="badge borrowed">Borrowed · {}</span>"#,
-                escape_html(&acc.owner_user)
-            )
-        } else {
-            String::new()
-        };
         let mut meta_parts = Vec::new();
         if name != acc.alias {
             meta_parts.push(escape_html(&acc.alias));
         }
         if !email.is_empty() {
             meta_parts.push(escape_html(email));
+        }
+        if let Some(machine) = acc
+            .reported_by_machine
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            meta_parts.push(format!("via {}", escape_html(machine)));
         }
         if active_leases > 0 {
             meta_parts.push(format!(
@@ -577,69 +540,35 @@ fn render_accounts_section(
             "third-party",
             now,
         );
-        let credits_resets_cell = render_credits_and_resets_cell(acc, ctx, is_borrowed, now);
+        let credits_resets_cell = render_credits_and_resets_cell(acc, now);
         let updated = render_age_span(acc.quota.fetched_at.or(Some(acc.updated_at)), now, "");
-        let use_cmd = format!("agyctl use {}", shell_quote(&acc.alias));
+        let launch_cmd = format!("agyctl agy --account {}", shell_quote(&acc.alias));
         let has_resets = acc
             .quota
             .banked_resets
             .iter()
             .any(|r| r.remaining_count > 0);
-        let claimable_reset = if !is_borrowed {
-            acc.quota.select_claimable_reset(None).ok()
-        } else {
-            None
-        };
 
-        let reset_btn = if let Some(reset) = claimable_reset {
-            let lbl = reset.display_label.as_deref().unwrap_or(&reset.reset_id);
-            format!(
-                r#"<details class="popover-menu">
-  <summary class="btn xs accent">Apply reset</summary>
-  <div class="popover">
-    <div class="popover-head"><span>Apply banked reset?</span></div>
-    <p class="popover-copy">Redeems <strong>{}</strong> on <code>{}</code> and refreshes quota immediately.</p>
-    <div class="inline-row">
-      <button class="btn xs ghost" type="button" data-close-details>Cancel</button>
-      <form method="post" action="/ui/accounts/reset">
-        <input type="hidden" name="csrf" value="{}" />
-        <input type="hidden" name="alias" value="{}" />
-        <input type="hidden" name="reset_id" value="{}" />
-        <button class="btn xs accent" type="submit">Apply reset</button>
-      </form>
-    </div>
-  </div>
-</details>"#,
-                escape_html(lbl),
-                escape_html(&acc.alias),
-                escape_html(ctx.csrf_token),
-                escape_html(&acc.alias),
-                escape_html(&reset.reset_id),
-            )
-        } else {
-            String::new()
-        };
-
-        let manage = render_account_manage_popover(acc, ctx, is_borrowed, now);
+        let manage = render_account_manage_popover(acc, ctx, now);
         let search_blob = format!(
-            "{} {} {} {}",
+            "{} {} {} {} {}",
             acc.alias,
             acc.label.as_deref().unwrap_or(""),
             email,
             acc.plan_tier.display_name(),
+            acc.reported_by_machine.as_deref().unwrap_or(""),
         );
         let row_class = if is_best { "recommended" } else { "" };
 
         let _ = write!(
             rows,
-            r#"<tr class="{row_class}" data-account-row data-search="{}" data-status="{sev}" data-borrowed="{is_borrowed}" data-has-resets="{has_resets}">
+            r#"<tr class="{row_class}" data-account-row data-search="{}" data-status="{sev}" data-has-resets="{has_resets}">
   <td>
     <div class="account-cell">
       <div class="account-title">
         <strong translate="no">{}</strong>
         {next_badge}
         {tier_badge}
-        {borrowed_badge}
       </div>
       <div class="account-meta" translate="no">{meta_line}</div>
     </div>
@@ -655,19 +584,17 @@ fn render_accounts_section(
   </td>
   <td>
     <div class="row-actions">
-      <button class="btn xs" type="button" data-copy-text="{}" title="Copy agyctl use command">Copy</button>
-      {reset_btn}
+      <button class="btn xs" type="button" data-copy-text="{}" title="Copy agyctl launch command">Copy</button>
       {manage}
     </div>
   </td>
 </tr>"#,
             escape_html(&search_blob),
             escape_html(name),
-            escape_html(&use_cmd),
+            escape_html(&launch_cmd),
         );
     }
 
-    // Only show search/filter bar when there are 5+ accounts (keeps small pools calm & clean).
     let toolbar = if snap.accounts.len() >= 5 {
         r#"<div class="toolbar">
     <input id="account-search" class="search-input" type="search" placeholder="Filter accounts..." autocomplete="off" />
@@ -675,23 +602,11 @@ fn render_accounts_section(
       <button class="chip" type="button" data-filter="all" aria-pressed="true">All</button>
       <button class="chip" type="button" data-filter="ready" aria-pressed="false">Available</button>
       <button class="chip" type="button" data-filter="attention" aria-pressed="false">Attention</button>
-      <button class="chip" type="button" data-filter="borrowed" aria-pressed="false">Borrowed</button>
       <button class="chip" type="button" data-filter="resets" aria-pressed="false">Resets</button>
     </div>
   </div>"#
     } else {
         ""
-    };
-
-    let add_btn = if ctx.browser_add_enabled {
-        r#"<a class="btn sm primary" href="/accounts/add">Add account</a>"#
-    } else {
-        ""
-    };
-    let connect_cls = if ctx.browser_add_enabled {
-        "btn sm"
-    } else {
-        "btn sm primary"
     };
 
     format!(
@@ -702,9 +617,7 @@ fn render_accounts_section(
       <span class="count">{}</span>
     </div>
     <div class="section-actions">
-      <form method="post" action="/ui/accounts/refresh-all"><input type="hidden" name="csrf" value="{}"><button class="btn sm" type="submit">Refresh</button></form>
-      <button class="{connect_cls}" type="button" data-toggle-connect>Connect machine</button>
-      {add_btn}
+      <button class="btn sm primary" type="button" data-toggle-connect>Connect machine</button>
     </div>
   </div>
   <div class="panel">
@@ -728,7 +641,6 @@ fn render_accounts_section(
   </div>
 </section>"#,
         snap.accounts.len(),
-        escape_html(ctx.csrf_token),
     )
 }
 
@@ -776,12 +688,7 @@ fn render_meter_row(
     }
 }
 
-fn render_credits_and_resets_cell(
-    acc: &ServerAccountRecord,
-    ctx: &DashboardContext<'_>,
-    is_borrowed: bool,
-    now: DateTime<Utc>,
-) -> String {
+fn render_credits_and_resets_cell(acc: &ServerAccountRecord, now: DateTime<Utc>) -> String {
     let credits_line = acc
         .quota
         .remaining_credits
@@ -807,6 +714,7 @@ fn render_credits_and_resets_cell(
         .filter(|r| r.is_claimable_now())
         .map(|r| r.remaining_count)
         .sum();
+    let reset_cmd = format!("agyctl reset {}", shell_quote(&acc.alias));
 
     let mut items = String::new();
     for r in &active_resets {
@@ -820,18 +728,14 @@ fn render_credits_and_resets_cell(
             .expire_time
             .map(|t| format!("Expires {}", format_until(t, now)))
             .unwrap_or_else(|| "No expiry".to_string());
-        let action_html = if is_borrowed {
-            r#"<span class="offer-reason">Owner-only action</span>"#.to_string()
-        } else if r.is_claimable_now() {
+        let action_html = if r.is_claimable_now() {
             format!(
-                r#"<form method="post" action="/ui/accounts/reset"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="alias" value="{}"><input type="hidden" name="reset_id" value="{}"><button class="btn xs accent" type="submit">Apply reset</button></form>"#,
-                escape_html(ctx.csrf_token),
-                escape_html(&acc.alias),
-                escape_html(&r.reset_id),
+                r#"<button class="btn xs accent" type="button" data-copy-text="{}">Copy <code>agyctl reset</code></button>"#,
+                escape_html(&reset_cmd),
             )
         } else {
             format!(
-                r#"<span class="offer-reason">{}</span><button class="btn xs" type="button" disabled>Apply reset</button>"#,
+                r#"<span class="offer-reason">{}</span>"#,
                 escape_html(&r.ineligible_reason_label()),
             )
         };
@@ -861,6 +765,7 @@ fn render_credits_and_resets_cell(
     <summary class="state {pill_cls}">{pill_text}</summary>
     <div class="popover">
       <div class="popover-head"><span>Banked resets</span><span>{total_count}</span></div>
+      <p class="popover-copy">Claim inside unmodified <code>agy</code> via <code>/usage</code>.</p>
       <ul class="offer-list">{items}</ul>
     </div>
   </details>
@@ -872,50 +777,12 @@ fn render_credits_and_resets_cell(
 fn render_account_manage_popover(
     acc: &ServerAccountRecord,
     ctx: &DashboardContext<'_>,
-    is_borrowed: bool,
     now: DateTime<Utc>,
 ) -> String {
     let csrf = escape_html(ctx.csrf_token);
     let alias = escape_html(&acc.alias);
     let current_label = escape_html(acc.label.as_deref().unwrap_or(""));
-
-    let refresh_section = format!(
-        r#"<div class="popover-section">
-  <form class="inline-form" method="post" action="/ui/accounts/refresh">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    <input type="hidden" name="alias" value="{alias}" />
-    <button class="btn sm" type="submit">Refresh quota now</button>
-  </form>
-</div>"#
-    );
-
-    if is_borrowed {
-        return format!(
-            r#"<details class="popover-menu">
-  <summary class="btn xs ghost">Manage</summary>
-  <div class="popover">
-    <div class="popover-head"><span>Borrowed</span><code>{alias}</code></div>
-    {refresh_section}
-    <p class="popover-copy">Owned by <strong>{}</strong>.</p>
-  </div>
-</details>"#,
-            escape_html(&acc.owner_user)
-        );
-    }
-
-    let renew_section = if ctx.browser_add_enabled {
-        format!(
-            r#"<div class="popover-section">
-  <form class="inline-form" method="post" action="/accounts/renew">
-    <input type="hidden" name="csrf" value="{csrf}" />
-    <input type="hidden" name="alias" value="{alias}" />
-    <button class="btn sm" type="submit">Renew Google login</button>
-  </form>
-</div>"#
-        )
-    } else {
-        String::new()
-    };
+    let reset_cmd = format!("agyctl reset {}", shell_quote(&acc.alias));
 
     let resets_section = {
         let active: Vec<&BankedReset> = acc
@@ -927,7 +794,7 @@ fn render_account_manage_popover(
         if active.is_empty() {
             r#"<div class="popover-section">
   <span class="popover-label">Banked resets</span>
-  <p class="popover-copy">No banked resets available on this account.</p>
+  <p class="popover-copy">No banked resets reported on this account.</p>
 </div>"#
                 .to_string()
         } else {
@@ -940,8 +807,8 @@ fn render_account_manage_popover(
                     .unwrap_or_else(|| "No expiry".to_string());
                 let ctrl = if r.is_claimable_now() {
                     format!(
-                        r#"<form method="post" action="/ui/accounts/reset"><input type="hidden" name="csrf" value="{csrf}" /><input type="hidden" name="alias" value="{alias}" /><input type="hidden" name="reset_id" value="{}" /><button class="btn xs accent" type="submit">Apply reset</button></form>"#,
-                        escape_html(&r.reset_id),
+                        r#"<button class="btn xs accent" type="button" data-copy-text="{}">Copy reset cmd</button>"#,
+                        escape_html(&reset_cmd),
                     )
                 } else {
                     format!(
@@ -971,8 +838,6 @@ fn render_account_manage_popover(
   <summary class="btn xs ghost">Manage</summary>
   <div class="popover">
     <div class="popover-head"><span>Manage</span><code>{alias}</code></div>
-    {refresh_section}
-    {renew_section}
     {resets_section}
     <div class="popover-section">
       <span class="popover-label">Label</span>
@@ -996,27 +861,9 @@ fn render_account_manage_popover(
         </div>
       </form>
     </div>
-    <div class="popover-section">
-      <span class="popover-label">Lend to teammate</span>
-      <form class="inline-form" method="post" action="/ui/loans/create">
-        <input type="hidden" name="csrf" value="{csrf}" />
-        <input type="hidden" name="alias" value="{alias}" />
-        <input class="field-input" name="borrower_user" type="email" placeholder="teammate@sawmills.ai" required />
-        <div class="inline-row">
-          <select class="field-select" name="duration_hours" aria-label="Loan duration">
-            <option value="4">4 hours</option>
-            <option value="12">12 hours</option>
-            <option value="24" selected>24 hours</option>
-            <option value="72">3 days</option>
-            <option value="168">7 days</option>
-          </select>
-          <button class="btn xs accent" type="submit">Lend</button>
-        </div>
-      </form>
-    </div>
     <div class="popover-section danger-zone">
-      <span class="popover-label">Remove account</span>
-      <p class="popover-copy">Type <code>{alias}</code> to remove and end active loans/leases.</p>
+      <span class="popover-label">Remove metadata</span>
+      <p class="popover-copy">Type <code>{alias}</code> to remove synced metadata and release active leases (local credentials on your machines are untouched).</p>
       <form class="inline-form" method="post" action="/ui/accounts/delete">
         <input type="hidden" name="csrf" value="{csrf}" />
         <input type="hidden" name="alias" value="{alias}" />
@@ -1031,67 +878,14 @@ fn render_account_manage_popover(
     )
 }
 
-/// Unified tabbed Fleet section: keeps Machines, Loans, Swarm Leases, and Activity 1 click away
-/// without stacking four separate tables vertically.
+/// Unified tabbed Fleet section: Machines, Swarm Leases, and Activity.
 fn render_fleet_section(
     snap: &DashboardSnapshot<'_>,
     ctx: &DashboardContext<'_>,
     now: DateTime<Utc>,
 ) -> String {
     let active_machines = snap.machines.iter().filter(|m| !m.revoked).count();
-    let active_loans: Vec<&LoanRecord> = snap
-        .loans
-        .iter()
-        .filter(|l| l.ended_at.is_none() && l.expires_at > now)
-        .collect();
-    let viewer = ctx.signed_in_user;
-    let owned_accounts: Vec<&ServerAccountRecord> = snap
-        .accounts
-        .iter()
-        .filter(|a| viewer.is_none_or(|u| u.eq_ignore_ascii_case(&a.owner_user)))
-        .collect();
-
-    let lend_btn = if owned_accounts.is_empty() {
-        String::new()
-    } else {
-        let mut opts = String::new();
-        for a in &owned_accounts {
-            let _ = write!(
-                opts,
-                r#"<option value="{}">{}</option>"#,
-                escape_html(&a.alias),
-                escape_html(&a.alias)
-            );
-        }
-        format!(
-            r#"<details class="popover-menu">
-  <summary class="btn sm">Lend account</summary>
-  <div class="popover">
-    <div class="popover-head"><span>Lend to teammate</span></div>
-    <form class="inline-form" method="post" action="/ui/loans/create">
-      <input type="hidden" name="csrf" value="{}" />
-      <label class="popover-label" for="loan-alias">Account</label>
-      <select id="loan-alias" class="field-select" name="alias" required>{opts}</select>
-      <label class="popover-label" for="loan-borrower">Teammate email</label>
-      <input id="loan-borrower" class="field-input" name="borrower_user" type="email" placeholder="teammate@sawmills.ai" required />
-      <label class="popover-label" for="loan-hours">Duration</label>
-      <select id="loan-hours" class="field-select" name="duration_hours">
-        <option value="4">4 hours</option>
-        <option value="12">12 hours</option>
-        <option value="24" selected>24 hours</option>
-        <option value="72">3 days</option>
-        <option value="168">7 days</option>
-      </select>
-      <button class="btn sm primary" type="submit">Start loan</button>
-    </form>
-  </div>
-</details>"#,
-            escape_html(ctx.csrf_token),
-        )
-    };
-
     let machines_panel = render_machines_panel(snap.machines, ctx, now);
-    let loans_panel = render_loans_panel(&active_loans, ctx, now);
     let leases_panel = render_leases_panel(snap.leases, ctx, now);
     let activity_panel = render_activity_panel(snap, now);
 
@@ -1100,20 +894,16 @@ fn render_fleet_section(
   <div class="section-head">
     <div class="segmented" role="tablist" aria-label="Fleet tabs">
       <button class="seg-btn fleet-tab" type="button" role="tab" data-fleet-tab="machines" aria-selected="true">Machines ({active_machines})</button>
-      <button class="seg-btn fleet-tab" type="button" role="tab" data-fleet-tab="loans" aria-selected="false">Loans ({})</button>
       <button class="seg-btn fleet-tab" type="button" role="tab" data-fleet-tab="leases" aria-selected="false">Leases ({})</button>
       <button class="seg-btn fleet-tab" type="button" role="tab" data-fleet-tab="activity" aria-selected="false">Activity ({})</button>
     </div>
-    <div class="section-actions">{lend_btn}</div>
   </div>
   <div class="panel">
     <div class="tab-panel" data-fleet-panel="machines">{machines_panel}</div>
-    <div class="tab-panel" data-fleet-panel="loans" hidden>{loans_panel}</div>
     <div class="tab-panel" data-fleet-panel="leases" hidden>{leases_panel}</div>
     <div class="tab-panel" data-fleet-panel="activity" hidden>{activity_panel}</div>
   </div>
 </section>"#,
-        active_loans.len(),
         snap.leases.len(),
         snap.audit.len().min(25),
     )
@@ -1159,7 +949,7 @@ fn render_machines_panel(
         <summary class="btn xs ghost">Revoke</summary>
         <div class="popover">
           <div class="popover-head"><span>Revoke machine?</span></div>
-          <p class="popover-copy">Blocks <strong>{}</strong> from leasing new tokens. Active short-lived tokens remain valid until expiry.</p>
+          <p class="popover-copy">Blocks <strong>{}</strong> from syncing quota metadata or acquiring soft leases.</p>
           <div class="inline-row">
             <button class="btn xs ghost" type="button" data-close-details>Cancel</button>
             <form method="post" action="/ui/machines/revoke">
@@ -1206,51 +996,6 @@ fn render_machines_panel(
     };
 
     format!("{body}{revoked_disclosure}")
-}
-
-fn render_loans_panel(
-    active_loans: &[&LoanRecord],
-    ctx: &DashboardContext<'_>,
-    now: DateTime<Utc>,
-) -> String {
-    if active_loans.is_empty() {
-        return r#"<div class="empty-state">No active teammate loans. Borrowers receive access-only tokens and cannot sub-lend or redeem resets.</div>"#.to_string();
-    }
-    let viewer = ctx.signed_in_user;
-    let mut rows = String::new();
-    for loan in active_loans {
-        let role_badge = if viewer.is_some_and(|u| u.eq_ignore_ascii_case(&loan.borrower_user)) {
-            r#"<span class="badge borrowed">Borrowed</span>"#
-        } else {
-            r#"<span class="badge pro">Lent</span>"#
-        };
-        let _ = write!(
-            rows,
-            r#"<tr>
-  <td><strong translate="no">{}</strong> {role_badge}</td>
-  <td class="status-detail" translate="no">{} → {}</td>
-  <td class="status-detail">Expires {}</td>
-  <td>
-    <div class="row-actions">
-      <form method="post" action="/ui/loans/end">
-        <input type="hidden" name="csrf" value="{}" />
-        <input type="hidden" name="id" value="{}" />
-        <button class="btn xs danger" type="submit">End loan</button>
-      </form>
-    </div>
-  </td>
-</tr>"#,
-            escape_html(&loan.alias),
-            escape_html(&loan.lender_user),
-            escape_html(&loan.borrower_user),
-            format_until(loan.expires_at, now),
-            escape_html(ctx.csrf_token),
-            escape_html(&loan.id),
-        );
-    }
-    format!(
-        r#"<div class="table-wrap"><table class="ledger"><thead><tr><th>Account</th><th>Lender → Borrower</th><th>Expiry</th><th aria-label="Actions"></th></tr></thead><tbody>{rows}</tbody></table></div>"#
-    )
 }
 
 fn render_leases_panel(
@@ -1305,7 +1050,7 @@ fn render_activity_panel(snap: &DashboardSnapshot<'_>, now: DateTime<Utc>) -> St
     for ev in snap.audit.iter().take(25) {
         let badge_cls = if ev.action.contains("delete") || ev.action.contains("revoke") {
             "bad"
-        } else if ev.action.contains("reset") || ev.action.contains("approve") {
+        } else if ev.action.contains("approve") || ev.action.contains("sync") {
             "ok"
         } else {
             "idle"
@@ -1326,142 +1071,6 @@ fn render_activity_panel(snap: &DashboardSnapshot<'_>, now: DateTime<Utc>) -> St
         );
     }
     format!(r#"<div class="audit-list">{items}</div>"#)
-}
-
-// ---------- Action Pages (Add / Renew Account) ----------
-
-fn render_action_frame(
-    signed_in_user: Option<&str>,
-    title: &str,
-    error: Option<&str>,
-    body: &str,
-) -> String {
-    let identity = match signed_in_user {
-        Some(email) => format!(
-            r#"<span class="email" translate="no">{}</span><button class="btn sm ghost" type="button" id="theme-toggle">Dark</button>"#,
-            escape_html(email)
-        ),
-        None => r#"<span class="email">Local mode</span><button class="btn sm ghost" type="button" id="theme-toggle">Dark</button>"#.to_string(),
-    };
-    let err_html = match error.filter(|s| !s.trim().is_empty()) {
-        Some(msg) => format!(
-            r#"<div class="flash bad" role="alert"><span>{}</span></div>"#,
-            escape_html(msg)
-        ),
-        None => String::new(),
-    };
-    format!(
-        r##"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>{} · agyctl-central</title>
-  <link rel="icon" href="{FAVICON_DATA_URI}" />
-  <link rel="stylesheet" href="/assets/dashboard.css" />
-</head>
-<body>
-  <header class="topbar">
-    <div class="wrap topbar-inner">
-      <a class="wordmark" href="/" translate="no" aria-label="agyctl-central">
-        <span class="wordmark-mark">{BRAND_ICON}</span>
-        <span>agyctl</span>
-      </a>
-      <div class="identity">{identity}</div>
-    </div>
-  </header>
-  <main id="main" class="wrap dashboard-main">
-    <div class="action-shell">
-      <a class="back-link" href="/">← Back to accounts</a>
-      {err_html}
-      <section class="panel action-card">
-        <h1>{}</h1>
-        {body}
-      </section>
-    </div>
-  </main>
-  <script src="/assets/dashboard.js" defer></script>
-</body>
-</html>"##,
-        escape_html(title),
-        escape_html(title),
-    )
-}
-
-pub(super) fn render_add_account_page(
-    signed_in_user: Option<&str>,
-    csrf_token: &str,
-    error: Option<&str>,
-) -> String {
-    let body = format!(
-        r#"<p class="action-lede">Name the account, then sign in with the Google account you want to store in this server's encrypted vault.</p>
-<form class="action-form" method="post" action="/accounts/add">
-  <input type="hidden" name="csrf" value="{}" />
-  <div class="form-field">
-    <label for="alias">Alias</label>
-    <input id="alias" class="field-input" name="alias" required maxlength="64" autocomplete="off" spellcheck="false" placeholder="e.g. ultra-1" />
-    <span class="hint">Short handle used with <code>agyctl use &lt;alias&gt;</code> (letters, digits, <code>-</code>, <code>_</code>).</span>
-  </div>
-  <div class="form-field">
-    <label for="label">Label (optional)</label>
-    <input id="label" class="field-input" name="label" maxlength="64" autocomplete="off" placeholder="e.g. Primary Ultra" />
-  </div>
-  <div class="form-field">
-    <label for="auth_method">Account type</label>
-    <select id="auth_method" class="field-select" name="auth_method">
-      <option value="personal" selected>Personal Google Account (Ultra / Pro / Free)</option>
-      <option value="business">Business / Gemini Enterprise</option>
-    </select>
-  </div>
-  <div>
-    <button class="btn primary" type="submit">Continue to Google sign-in</button>
-  </div>
-</form>"#,
-        escape_html(csrf_token),
-    );
-    render_action_frame(signed_in_user, "Add an Antigravity account", error, &body)
-}
-
-pub(super) fn render_oauth_code_page(
-    signed_in_user: Option<&str>,
-    alias: &str,
-    renew: bool,
-    authorize_url: &str,
-    csrf_token: &str,
-    error: Option<&str>,
-) -> String {
-    let verb = if renew { "Renew" } else { "Add" };
-    let title = format!("{verb} {alias}");
-    let body = format!(
-        r#"<p class="action-lede">Sign in with the Google account for <strong translate="no">{}</strong>, then paste the authorization code (or full callback URL) below within 10 minutes.</p>
-<div class="oauth-steps">
-  <div class="oauth-step">
-    <div class="oauth-step-title">1. Open Google sign-in</div>
-    <p>Choose the Google account you want to connect and grant Antigravity access.</p>
-    <div>
-      <a class="btn accent" href="{}" target="_blank" rel="noopener noreferrer">Open Google sign-in ↗</a>
-    </div>
-  </div>
-  <div class="oauth-step">
-    <div class="oauth-step-title">2. Paste the authorization code</div>
-    <p>After signing in, copy the code shown on <code>antigravity.google/oauth-callback</code> (or copy the page URL) and paste it here.</p>
-    <form class="action-form" method="post" action="/accounts/login/complete">
-      <input type="hidden" name="csrf" value="{}" />
-      <div class="form-field">
-        <label for="code">Authorization code or callback URL</label>
-        <input id="code" class="field-input" name="code" required autocomplete="off" spellcheck="false" placeholder="4/0A... or https://antigravity.google/oauth-callback?code=..." />
-      </div>
-      <div>
-        <button class="btn primary" type="submit">Save account</button>
-      </div>
-    </form>
-  </div>
-</div>"#,
-        escape_html(alias),
-        escape_html(authorize_url),
-        escape_html(csrf_token),
-    );
-    render_action_frame(signed_in_user, &title, error, &body)
 }
 
 // ---------- Helpers ----------

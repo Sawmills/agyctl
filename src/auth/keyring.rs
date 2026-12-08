@@ -41,7 +41,9 @@ impl SystemKeyring {
         let file_only = std::env::var_os("AGYCTL_USE_FILE_KEYRING").is_some();
         let prefer_file_fallback = file_only || std::env::var_os("SSH_CONNECTION").is_some();
         Self {
-            file_fallback_path: gemini_dir.join("antigravity-cli").join("oauth_token.json"),
+            file_fallback_path: gemini_dir
+                .join("antigravity-cli")
+                .join(crate::isolated_home::AGY_OAUTH_TOKEN_FILE),
             prefer_file_fallback,
             file_only,
         }
@@ -57,10 +59,19 @@ impl SystemKeyring {
     }
 
     fn read_file_fallback(&self) -> Result<AntigravityKeyringEnvelope, KeyringError> {
-        if !self.file_fallback_path.exists() {
-            return Err(KeyringError::NotFound);
-        }
-        let raw = std::fs::read_to_string(&self.file_fallback_path)?;
+        let path = if self.file_fallback_path.exists() {
+            self.file_fallback_path.clone()
+        } else {
+            let legacy = self
+                .file_fallback_path
+                .parent()
+                .map(|p| p.join("oauth_token.json"));
+            match legacy {
+                Some(p) if p.exists() => p,
+                _ => return Err(KeyringError::NotFound),
+            }
+        };
+        let raw = std::fs::read_to_string(&path)?;
         AntigravityKeyringEnvelope::decode_keyring_raw(&raw)
     }
 

@@ -1,22 +1,19 @@
-//! `agyctl agy`: Bucket-aware launcher, zero-`$HOME`-breakage loopback relay pinning,
-//! billing/overage guards, and automatic 429/`RESOURCE_EXHAUSTED` failover with `--conversation`.
+//! `agyctl agy`: Bucket-aware launcher, per-account isolated `$HOME` execution (zero MITM,
+//! zero host keyring mutation), billing/overage guards, and automatic quota-exhaustion failover
+//! with `--conversation`.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
-use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
 use crate::agy_args::{ParsedAgyArgs, apply_overage_guard, build_recovery_args};
 use crate::alias_suggest::format_unknown_alias;
-use crate::auth::keyring::{KeyringBackend, SystemKeyring};
-use crate::auth::{AntigravityKeyringEnvelope, AuthMethod};
 use crate::commands::{load_all_candidates, read_default_agy_model};
-use crate::config::{AGY_CA_CERT_ENV, AppPaths, PINNED_ALIAS_ENV};
-use crate::error::KeyringError;
-use crate::quota::{SelectionPolicy, select_best_account};
-use crate::relay::{StaticTokenSupplier, TokenSupplier, start_relay};
-use crate::store::{ActiveSource, ProfileStore};
+use crate::config::{AppPaths, PINNED_ALIAS_ENV};
+use crate::isolated_home::{IsolatedHome, capture_rotated_token, provision_exec_home};
+use crate::quota::fetch::fetch_profile_via_isolated_agy;
+use crate::quota::{QuotaDemand, SelectionPolicy, select_best_account};
+use crate::store::{ActiveSource, ProfileStore, SavedProfile};
 
 pub const DEFAULT_RECOVERY_PROMPT: &str = "Continue from where the previous turn hit a rate limit.";
 
@@ -25,13 +22,13 @@ pub struct AgyLaunchOptions {
     pub recovery_prompt: String,
     pub allow_billing: bool,
     pub allow_overage: bool,
-    pub allow_resets: bool,
     pub max_recoveries: usize,
     pub args: Vec<String>,
 }
 
-/// Launch `agy` with bucket-aware account selection, loopback relay token injection,
-/// and automatic failover on quota exhaustion.
+/// Launch unmodified `agy` inside a per-account isolated home (`~/.agyctl/exec-homes/<alias>`),
+/// preserving the current working directory and all `~/.gemini` skills/conversations/MCP config
+/// via symlinks while never touching the host OS keyring or intercepting TLS.
 pub async fn run(paths: &AppPaths, opts: AgyLaunchOptions) -> Result<i32> {
     let parsed = ParsedAgyArgs::parse(&opts.args);
     let fallback_model = read_default_agy_model(paths);
@@ -47,51 +44,59 @@ pub async fn run(paths: &AppPaths, opts: AgyLaunchOptions) -> Result<i32> {
     let mut forced_alias = opts.account.clone();
 
     for attempt in 0..=opts.max_recoveries {
-        let (alias, source, supplier) = resolve_lane_supplier(
+        let (prof, exec_home) = resolve_local_exec_home(
             paths,
             forced_alias.as_deref(),
             &SelectionPolicy {
                 demand,
                 allow_billing: opts.allow_billing,
                 allow_overage: opts.allow_overage,
-                allow_resets: opts.allow_resets && forced_alias.is_none(),
+                allow_resets: false,
                 exclude_aliases: excluded.clone(),
             },
         )
         .await?;
 
-        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let relay = start_relay(bind, paths.ca_dir(), paths.relay_dir(), supplier).await?;
-
         eprintln!(
-            "[agyctl] launching agy on `{alias}` ({:?}, {}) via loopback relay {}",
-            source,
+            "[agyctl] launching unmodified agy on `{}` ({}) in isolated home {}",
+            prof.alias,
             demand.display_name(),
-            relay.proxy_url()
+            exec_home.home_dir.display()
         );
 
-        let status = Command::new("agy")
-            .args(&current_args)
-            .env("HTTPS_PROXY", relay.proxy_url())
-            .env("https_proxy", relay.proxy_url())
-            .env(AGY_CA_CERT_ENV, &relay.ca_cert_path)
-            .env(PINNED_ALIAS_ENV, &alias)
+        let mut cmd = Command::new("agy");
+        cmd.args(&current_args).env(PINNED_ALIAS_ENV, &prof.alias);
+        exec_home.apply_env(&mut cmd);
+
+        let status = cmd
             .status()
             .context("failed to execute `agy` (is Antigravity CLI installed and on PATH?)")?;
 
+        capture_rotated_token(paths, &prof.alias, &exec_home);
         let code = status.code().unwrap_or(1);
-        let exhausted = relay.observed_quota_exhaustion();
-        relay.shutdown();
 
-        if !exhausted || opts.account.is_some() || attempt == opts.max_recoveries {
+        if code == 0 || opts.account.is_some() || attempt == opts.max_recoveries {
             return Ok(code);
         }
 
-        // Automatic failover: exclude exhausted alias and resume conversation on next best account.
+        // Check via unmodified `agy usage --json` whether the selected account exhausted its pool.
+        let latest_env = exec_home
+            .read_token()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| prof.envelope.clone());
+        let exhausted = is_pool_exhausted(paths, &prof.alias, &latest_env, demand);
+
+        if !exhausted {
+            return Ok(code);
+        }
+
         eprintln!(
-            "[agyctl] quota exhaustion observed on `{alias}`; attempting automatic failover..."
+            "[agyctl] `{}` exhausted its {} quota; attempting automatic failover...",
+            prof.alias,
+            demand.display_name()
         );
-        excluded.push(alias);
+        excluded.push(prof.alias);
         forced_alias = None;
 
         if let Some(conv_id) = parsed
@@ -111,99 +116,79 @@ pub async fn run(paths: &AppPaths, opts: AgyLaunchOptions) -> Result<i32> {
     Ok(1)
 }
 
-/// Resolve a `TokenSupplier` for either an explicit alias or automatic bucket-aware selection.
-pub async fn resolve_lane_supplier(
+/// Resolve an explicit alias or auto-select the least-loaded **local** profile, then provision
+/// its isolated exec home (`~/.agyctl/exec-homes/<alias>`).
+pub async fn resolve_local_exec_home(
     paths: &AppPaths,
     explicit_alias: Option<&str>,
     policy: &SelectionPolicy,
-) -> Result<(String, ActiveSource, Arc<dyn TokenSupplier>)> {
+) -> Result<(SavedProfile, IsolatedHome)> {
     let candidates = load_all_candidates(paths, explicit_alias.is_none()).await?;
-    let all_aliases: Vec<String> = candidates.iter().map(|c| c.alias.clone()).collect();
+    let local_candidates: Vec<_> = candidates
+        .iter()
+        .filter(|c| c.source == ActiveSource::Local)
+        .cloned()
+        .collect();
+    let local_aliases: Vec<String> = local_candidates.iter().map(|c| c.alias.clone()).collect();
 
-    let (alias, source) = if let Some(target) = explicit_alias {
-        let Some(found) = candidates.iter().find(|c| c.alias == target) else {
-            bail!("{}", format_unknown_alias(target, &all_aliases));
-        };
-        if (found.auth_method.is_usage_based() || found.plan_tier.is_usage_based())
-            && !policy.allow_billing
+    let alias = if let Some(target) = explicit_alias {
+        if let Some(found) = local_candidates.iter().find(|c| c.alias == target) {
+            if (found.auth_method.is_usage_based() || found.plan_tier.is_usage_based())
+                && !policy.allow_billing
+            {
+                bail!(
+                    "`{target}` is a usage-based account ({}); pass --allow-billing to authorize",
+                    found.auth_method.display_name()
+                );
+            }
+            found.alias.clone()
+        } else if let Some(remote) = candidates
+            .iter()
+            .find(|c| c.alias == target && c.source == ActiveSource::Server)
         {
+            let via = remote
+                .reported_by_machine
+                .as_deref()
+                .unwrap_or("another machine");
             bail!(
-                "`{target}` is a usage-based account ({}); pass --allow-billing to authorize",
-                found.auth_method.display_name()
+                "account `{target}` is synced from `{via}` as metadata only (Google OAuth tokens never leave each machine).\n\
+                 Sign into `{target}` locally first with: agyctl login {target}"
             );
+        } else {
+            bail!("{}", format_unknown_alias(target, &local_aliases));
         }
-        (found.alias.clone(), found.source)
     } else {
-        let outcome = select_best_account(&candidates, policy)?;
-        eprintln!("[agyctl] selected `{}` — {}", outcome.alias, outcome.reason);
-        if let Some(reset_id) = &outcome.redeem_reset_id {
-            let proj = candidates
-                .iter()
-                .find(|c| c.alias == outcome.alias)
-                .and_then(|c| c.snapshot.cloudaicompanion_project.as_deref());
-            eprintln!(
-                "[agyctl] redeeming banked reset `{reset_id}` on `{}`...",
-                outcome.alias
+        if local_candidates.is_empty() {
+            bail!(
+                "no local profiles saved on this machine; run `agyctl save <alias>` or `agyctl login <alias>` first"
             );
-            crate::commands::resets::execute_reset_claim(
-                paths,
-                &outcome.alias,
-                outcome.source,
-                reset_id,
-                proj,
-            )
-            .await?;
         }
-        (outcome.alias, outcome.source)
+        let outcome = select_best_account(&local_candidates, policy)?;
+        eprintln!("[agyctl] selected `{}` — {}", outcome.alias, outcome.reason);
+        outcome.alias
     };
 
-    let supplier: Arc<dyn TokenSupplier> = match source {
-        ActiveSource::Local => {
-            let store = ProfileStore::new(paths.clone());
-            let prof = store.get(&alias)?;
-            seed_empty_keyring_if_missing(paths, &prof.envelope.access_only());
-            Arc::new(StaticTokenSupplier::new(
-                prof.alias,
-                prof.envelope.token.access_token,
-            ))
-        }
-        #[cfg(feature = "central")]
-        ActiveSource::Server | ActiveSource::Borrowed => {
-            let conn = crate::central::client::ServerConnection::load(paths)?
-                .context("server connection disappeared")?;
-            let client = crate::central::client::CentralClient::from_connection(&conn);
-            let initial = client.lease_token(&alias).await?;
-            seed_empty_keyring_if_missing(paths, &initial);
-            Arc::new(crate::central::client::ServerTokenSupplier::new(
-                alias.clone(),
-                conn,
-                initial,
-            ))
-        }
-        #[cfg(not(feature = "central"))]
-        ActiveSource::Server | ActiveSource::Borrowed => {
-            bail!("central feature disabled in this build")
-        }
-    };
-
-    Ok((alias, source, supplier))
+    let store = ProfileStore::new(paths.clone());
+    let prof = store.get(&alias)?;
+    let exec_home = provision_exec_home(paths, &prof.alias, &prof.envelope)?;
+    Ok((prof, exec_home))
 }
 
-/// On a fresh machine where `agy` has never been signed in locally (empty keyring), seed a
-/// short-lived access-only envelope (never a refresh token) so `agy` passes its startup auth check
-/// and sends requests through the loopback relay without popping an interactive Google OAuth tab.
-/// Never overwrites an existing keyring credential.
-fn seed_empty_keyring_if_missing(paths: &AppPaths, access_env: &AntigravityKeyringEnvelope) {
-    let keyring = SystemKeyring::new(&paths.gemini_dir);
-    if matches!(keyring.read_active(), Err(KeyringError::NotFound)) {
-        let mut seed = access_env.access_only();
-        seed.auth_method = AuthMethod::from_envelope_str(&seed.auth_method)
-            .as_envelope_str()
-            .to_string();
-        if seed.token.expiry.is_none() {
-            seed.token.expiry = Some(chrono::Utc::now() + chrono::Duration::minutes(45));
+fn is_pool_exhausted(
+    paths: &AppPaths,
+    alias: &str,
+    envelope: &crate::auth::AntigravityKeyringEnvelope,
+    demand: QuotaDemand,
+) -> bool {
+    let Ok(snap) = fetch_profile_via_isolated_agy(paths, alias, envelope, false) else {
+        return false;
+    };
+    match demand {
+        QuotaDemand::GeminiOnly => snap.is_group_exhausted(crate::quota::QuotaGroup::Gemini),
+        QuotaDemand::ThirdPartyPrimary => {
+            snap.is_group_exhausted(crate::quota::QuotaGroup::ThirdParty)
         }
-        let _ = keyring.write_active(&seed);
+        QuotaDemand::Both => snap.is_any_exhausted(),
     }
 }
 

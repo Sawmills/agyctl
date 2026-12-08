@@ -161,13 +161,11 @@
     for (const row of rows) {
       const hay = (row.dataset.search || "").toLowerCase();
       const status = row.dataset.status || "";
-      const borrowed = row.dataset.borrowed === "true";
       const hasResets = row.dataset.hasResets === "true";
       let ok = !q || hay.includes(q);
       if (ok) {
         if (currentFilter === "ready") ok = status === "ok";
         else if (currentFilter === "attention") ok = status === "warn" || status === "bad";
-        else if (currentFilter === "borrowed") ok = borrowed;
         else if (currentFilter === "resets") ok = hasResets;
       }
       row.hidden = !ok;

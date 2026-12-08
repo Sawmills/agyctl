@@ -1,4 +1,6 @@
-//! AES-256-GCM envelope vault keeping Google OAuth refresh credentials encrypted at rest.
+//! AES-256-GCM symmetric cipher for stateless SSO session cookies and SHA-256 machine token hashing.
+//!
+//! `agyctl-central` never stores or encrypts Google Antigravity OAuth tokens.
 
 use std::fs;
 use std::path::Path;
@@ -6,15 +8,14 @@ use std::path::Path;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
-use crate::auth::AntigravityKeyringEnvelope;
 use crate::config::atomic_write_private;
 use crate::error::CentralError;
 
-/// Symmetric AES-256-GCM vault cipher.
+/// Symmetric AES-256-GCM cipher used for sealing stateless SSO cookies and OIDC login state.
 #[derive(Clone)]
 pub struct VaultCipher {
     key: [u8; 32],
@@ -25,7 +26,7 @@ impl VaultCipher {
     pub fn from_raw_bytes(raw: &[u8]) -> Result<Self, CentralError> {
         let trimmed = raw.trim_ascii();
         if trimmed.is_empty() {
-            return Err(CentralError::Vault("vault key is empty".to_string()));
+            return Err(CentralError::Vault("session key is empty".to_string()));
         }
         let key: [u8; 32] = if trimmed.len() == 32 {
             let mut arr = [0u8; 32];
@@ -47,7 +48,7 @@ impl VaultCipher {
         Ok(Self { key })
     }
 
-    /// Load a vault key from disk.
+    /// Load a session key from disk.
     pub fn from_key_file(path: &Path) -> Result<Self, CentralError> {
         let bytes = fs::read(path)
             .map_err(|e| CentralError::Vault(format!("read key file {}: {e}", path.display())))?;
@@ -64,60 +65,8 @@ impl VaultCipher {
         Ok(Self { key: raw })
     }
 
-    /// Encrypt an `AntigravityKeyringEnvelope` as `v1:<b64(nonce || ciphertext)>`.
-    pub fn encrypt_envelope(
-        &self,
-        envelope: &AntigravityKeyringEnvelope,
-    ) -> Result<String, CentralError> {
-        let plaintext = serde_json::to_vec(envelope)
-            .map_err(|e| CentralError::Vault(format!("serialize envelope: {e}")))?;
-        let cipher =
-            Aes256Gcm::new_from_slice(&self.key).map_err(|e| CentralError::Vault(e.to_string()))?;
-        let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(nonce, plaintext.as_ref())
-            .map_err(|e| CentralError::Vault(format!("encrypt failed: {e}")))?;
-
-        let mut combined = Vec::with_capacity(12 + ciphertext.len());
-        combined.extend_from_slice(&nonce_bytes);
-        combined.extend_from_slice(&ciphertext);
-        Ok(format!("v1:{}", BASE64_STD.encode(combined)))
-    }
-
-    /// Decrypt an encrypted envelope string (`v1:<b64>` or legacy unprefixed URL-safe sealed JSON).
-    pub fn decrypt_envelope(
-        &self,
-        encoded: &str,
-    ) -> Result<AntigravityKeyringEnvelope, CentralError> {
-        let Some(b64) = encoded.strip_prefix("v1:") else {
-            // Backward-compatible fallback for accounts saved before `v1:` prefixing on web OAuth.
-            return self
-                .unseal_json::<AntigravityKeyringEnvelope>(encoded)
-                .map_err(|_| CentralError::Vault("unsupported ciphertext version".to_string()));
-        };
-        let combined = BASE64_STD
-            .decode(b64)
-            .map_err(|e| CentralError::Vault(format!("invalid ciphertext base64: {e}")))?;
-        if combined.len() <= 12 {
-            return Err(CentralError::Vault("truncated ciphertext".to_string()));
-        }
-        let (nonce_bytes, ct) = combined.split_at(12);
-        let cipher =
-            Aes256Gcm::new_from_slice(&self.key).map_err(|e| CentralError::Vault(e.to_string()))?;
-        let plaintext = cipher
-            .decrypt(Nonce::from_slice(nonce_bytes), ct)
-            .map_err(|_| {
-                CentralError::Vault("decryption failed (bad key or tampered data)".to_string())
-            })?;
-        serde_json::from_slice(&plaintext)
-            .map_err(|e| CentralError::Vault(format!("decode decrypted envelope: {e}")))
-    }
-
     /// Seal any JSON-serializable payload with AES-256-GCM using URL-safe base64 (cookie-safe).
     pub fn seal_json<T: serde::Serialize>(&self, value: &T) -> Result<String, CentralError> {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let plaintext = serde_json::to_vec(value)
             .map_err(|e| CentralError::Vault(format!("serialize payload: {e}")))?;
         let cipher =
@@ -138,7 +87,6 @@ impl VaultCipher {
         &self,
         encoded: &str,
     ) -> Result<T, CentralError> {
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let combined = URL_SAFE_NO_PAD
             .decode(encoded)
             .map_err(|e| CentralError::Vault(format!("invalid sealed base64: {e}")))?;
@@ -161,9 +109,9 @@ pub fn hash_machine_token(raw_token: &str) -> String {
     hex::encode(Sha256::digest(raw_token.as_bytes()))
 }
 
-/// Generate a cryptographically random URL-safe bearer token.
+/// Generate a cryptographically random URL-safe secret token (used for machine bearer tokens and enrollment codes).
 pub fn generate_secret_token(prefix: &str) -> String {
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    format!("{prefix}_{}", hex::encode(bytes))
+    let mut buf = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut buf);
+    format!("{prefix}{}", URL_SAFE_NO_PAD.encode(buf))
 }

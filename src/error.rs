@@ -79,20 +79,7 @@ pub enum QuotaError {
     FetchFailed(String),
 }
 
-/// Errors returned by the loopback relay.
-#[derive(Debug, Error)]
-pub enum RelayError {
-    #[error("failed to initialize relay CA certificate: {0}")]
-    CaInit(String),
-
-    #[error("failed to bind loopback relay listener: {0}")]
-    Bind(#[from] std::io::Error),
-
-    #[error("upstream request failed: {0}")]
-    Upstream(String),
-}
-
-/// Errors returned by `agyctl-central` vault and storage layers.
+/// Errors returned by `agyctl-central` session signing and storage layers.
 #[cfg(feature = "central")]
 #[derive(Debug, Error)]
 pub enum CentralError {
@@ -108,12 +95,9 @@ pub enum CentralError {
     #[error("conflict: {0}")]
     Conflict(String),
 
-    #[error("vault cryptographic error: {0}")]
+    #[error("session cryptographic error: {0}")]
     Vault(String),
 
     #[error("storage backend error: {0}")]
     Storage(String),
-
-    #[error("refresh owner lease unavailable for account `{0}`")]
-    LeaseUnavailable(String),
 }

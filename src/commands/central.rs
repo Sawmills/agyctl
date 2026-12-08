@@ -1,5 +1,8 @@
-//! Account server client commands: `connect`, `disconnect`, `migrate`, `devices`,
-//! `loans`, `lease`, and `app-auth`.
+//! Metadata & soft-lease coordination server commands:
+//! `connect`, `disconnect`, `push`, `devices`, `lease`, and `audit`.
+//!
+//! Strictly metadata-only: zero Google OAuth credentials are ever uploaded to or fetched from
+//! `agyctl-central`, and cross-user account sharing/loans are unsupported.
 
 use std::time::Duration;
 
@@ -8,38 +11,11 @@ use chrono::Utc;
 use clap::Subcommand;
 use comfy_table::{Cell, Table, presets::UTF8_FULL};
 
-use crate::auth::keyring::SystemKeyring;
-use crate::central::app_auth;
 use crate::central::client::{CentralClient, ServerConnection};
 use crate::config::AppPaths;
-use crate::quota::QuotaGroup;
-use crate::store::ProfileStore;
-
-#[derive(Subcommand, Debug)]
-pub enum LoansAction {
-    /// Lend a server account to a teammate.
-    Lend {
-        alias: String,
-        #[arg(long)]
-        to: String,
-        #[arg(long, default_value_t = 24)]
-        hours: i64,
-    },
-    /// List active and recent loans.
-    List {
-        /// Print JSON array for scripts and AI agents.
-        #[arg(long)]
-        json: bool,
-    },
-    /// End an active loan by ID.
-    End { loan_id: String },
-    /// Show recent loan/account audit trail.
-    Audit {
-        /// Print JSON array for scripts and AI agents.
-        #[arg(long)]
-        json: bool,
-    },
-}
+use crate::quota::fetch::fetch_profile_via_isolated_agy;
+use crate::quota::{QuotaGroup, QuotaSnapshot};
+use crate::store::{PlanTier, ProfileStore};
 
 #[derive(Subcommand, Debug)]
 pub enum LeaseAction {
@@ -63,24 +39,6 @@ pub enum LeaseAction {
     },
     /// Release a lease by ID.
     Release { lease_id: String },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum AppAuthAction {
-    /// Pin Antigravity 2.0 App & IDE Extensions to a server account (short-lived tokens only).
-    Enable {
-        #[arg(long)]
-        account: String,
-        /// Refresh interval in seconds (default: 1800s / 30m).
-        #[arg(long, default_value_t = 1800)]
-        interval_secs: u64,
-    },
-    /// Run a single short-lived keyring token refresh cycle now.
-    Refresh,
-    /// Show current app-auth status.
-    Status,
-    /// Disable app-auth and remove background launchd/systemd timer.
-    Disable,
 }
 
 pub async fn run_connect(
@@ -143,76 +101,65 @@ pub fn run_disconnect(paths: &AppPaths, forget: bool) -> Result<()> {
         println!("Disconnected and removed saved machine credentials.");
     } else {
         ServerConnection::remove(paths)?;
-        println!("Disconnected from account server.");
+        println!("Disconnected from coordination server.");
     }
     Ok(())
 }
 
-pub async fn run_migrate(
-    paths: &AppPaths,
-    alias: Option<&str>,
-    all: bool,
-    remove_local: bool,
-) -> Result<()> {
+/// Push local profile quota metadata (zero OAuth tokens!) to `agyctl-central`.
+pub async fn run_push(paths: &AppPaths, alias: Option<&str>, all: bool) -> Result<()> {
     let conn = match ServerConnection::load(paths)? {
         Some(c) => c,
         None => {
             bail!(
-                "not connected to an account server.\n\
-                 - To import your currently signed-in Antigravity login into local agyctl: run `agyctl save <alias>`\n\
-                 - To migrate local profiles onto an account server: run `agyctl connect --server https://YOUR-SERVER`, then `agyctl migrate --all`\n\
-                 - Run `agyctl quickstart migrate` for step-by-step instructions."
+                "not connected to a coordination server.\n\
+                 - To import your live Antigravity login locally: run `agyctl save <alias>`\n\
+                 - To connect to agyctl-central: run `agyctl connect --server https://YOUR-SERVER`, then `agyctl push --all`"
             );
         }
     };
 
-    if !all && alias.is_none() {
-        let store = ProfileStore::new(paths.clone());
-        let saved: Vec<String> = store
-            .list()
-            .map(|list| list.into_iter().map(|p| p.alias).collect())
-            .unwrap_or_default();
-        if saved.is_empty() {
-            bail!(
-                "specify an alias (`agyctl migrate <alias>`) or `--all`.\n\
-                 No local profiles are saved yet — import your live login first with `agyctl save <alias>`."
-            );
-        }
-        bail!(
-            "specify an alias (`agyctl migrate <alias>`) or `--all`.\n\
-             Saved local profiles ready to migrate: {}",
-            saved.join(", ")
-        );
-    }
-
-    let client = CentralClient::from_connection(&conn);
     let store = ProfileStore::new(paths.clone());
     let profiles = if let Some(target) = alias {
         vec![store.get(target)?]
-    } else {
+    } else if all {
         store.list()?
+    } else {
+        let list = store.list()?;
+        if list.is_empty() {
+            bail!(
+                "no local profiles saved yet — run `agyctl save <alias>` or `agyctl login <alias>` first."
+            );
+        }
+        list
     };
+
     if profiles.is_empty() {
         println!(
-            "No local profiles to migrate. Run `agyctl save <alias>` to import your current live login first."
+            "No local profiles to sync. Run `agyctl save <alias>` to import your current live login first."
         );
         return Ok(());
     }
+
+    let client = CentralClient::from_connection(&conn);
     for prof in profiles {
+        let snap = fetch_profile_via_isolated_agy(paths, &prof.alias, &prof.envelope, false)
+            .unwrap_or_else(|_| QuotaSnapshot {
+                plan_tier: prof.plan_tier.clone(),
+                ..Default::default()
+            });
+        let tier = if snap.plan_tier == PlanTier::Unknown {
+            prof.plan_tier.clone()
+        } else {
+            snap.plan_tier.clone()
+        };
         client
-            .upsert_account(
-                &prof.alias,
-                prof.label.clone(),
-                prof.identity.clone(),
-                prof.plan_tier.clone(),
-                prof.envelope.clone(),
-                false,
-            )
+            .sync_account(&prof.alias, prof.label, prof.identity, tier, snap, false)
             .await?;
-        println!("Migrated `{}` -> {}", prof.alias, conn.server_url);
-        if remove_local {
-            let _ = store.remove(&prof.alias);
-        }
+        println!(
+            "Synced metadata for `{}` -> {} (OAuth credentials stayed local)",
+            prof.alias, conn.server_url
+        );
     }
     Ok(())
 }
@@ -262,79 +209,33 @@ pub async fn run_devices(paths: &AppPaths, revoke: Option<String>, json: bool) -
     Ok(())
 }
 
-pub async fn run_loans(paths: &AppPaths, action: LoansAction) -> Result<()> {
+pub async fn run_audit(paths: &AppPaths, json: bool) -> Result<()> {
     let conn = require_connection(paths)?;
     let client = CentralClient::from_connection(&conn);
-    match action {
-        LoansAction::Lend { alias, to, hours } => {
-            let loan = client.create_loan(&alias, &to, hours).await?;
-            println!(
-                "Lent `{}` to {} until {} (loan_id: {})",
-                loan.alias,
-                loan.borrower_user,
-                loan.expires_at.format("%Y-%m-%d %H:%M UTC"),
-                loan.id
-            );
-        }
-        LoansAction::List { json } => {
-            let loans = client.list_loans().await?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "schema_version": 1,
-                        "loans": loans,
-                    }))?
-                );
-                return Ok(());
-            }
-            let mut table = Table::new();
-            table.load_preset(UTF8_FULL).set_header(vec![
-                "Loan ID", "Alias", "Lender", "Borrower", "Expires", "Ended",
-            ]);
-            for l in loans {
-                table.add_row(vec![
-                    Cell::new(l.id),
-                    Cell::new(l.alias),
-                    Cell::new(l.lender_user),
-                    Cell::new(l.borrower_user),
-                    Cell::new(l.expires_at.format("%Y-%m-%d %H:%M").to_string()),
-                    Cell::new(
-                        l.ended_at
-                            .map(|t| t.format("%H:%M").to_string())
-                            .unwrap_or_else(|| "-".into()),
-                    ),
-                ]);
-            }
-            println!("{table}");
-        }
-        LoansAction::End { loan_id } => {
-            client.end_loan(&loan_id).await?;
-            println!("Ended loan `{loan_id}`.");
-        }
-        LoansAction::Audit { json } => {
-            let events = client.list_audit().await?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "schema_version": 1,
-                        "events": events,
-                    }))?
-                );
-                return Ok(());
-            }
-            for ev in events {
-                println!(
-                    "{}  {}  {}  {}  {}",
-                    ev.timestamp.format("%Y-%m-%d %H:%M:%S"),
-                    ev.actor,
-                    ev.action,
-                    ev.target,
-                    ev.detail
-                );
-            }
-        }
+    let events = client.list_audit().await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "events": events,
+            }))?
+        );
+        return Ok(());
+    }
+    if events.is_empty() {
+        println!("No recent activity recorded.");
+        return Ok(());
+    }
+    for ev in events {
+        println!(
+            "{}  {}  {}  {}  {}",
+            ev.timestamp.format("%Y-%m-%d %H:%M:%S"),
+            ev.actor,
+            ev.action,
+            ev.target,
+            ev.detail
+        );
     }
     Ok(())
 }
@@ -402,59 +303,7 @@ pub async fn run_lease(paths: &AppPaths, action: LeaseAction) -> Result<()> {
     Ok(())
 }
 
-pub async fn run_app_auth(paths: &AppPaths, action: AppAuthAction) -> Result<()> {
-    match action {
-        AppAuthAction::Enable {
-            account,
-            interval_secs,
-        } => {
-            let cfg = app_auth::enable(paths, &account, interval_secs).await?;
-            println!(
-                "Enabled app-auth for `{}` (Antigravity 2.0 App + IDE extensions; refreshes every {}s; no refresh tokens stored on disk).",
-                cfg.account_alias, cfg.refresh_interval_secs
-            );
-        }
-        AppAuthAction::Refresh => {
-            let keyring = SystemKeyring::new(&paths.gemini_dir);
-            let cfg = app_auth::refresh_once(paths, &keyring).await?;
-            println!(
-                "Refreshed short-lived access token for `{}` (expires: {}).",
-                cfg.account_alias,
-                cfg.token_expiry
-                    .map(|t| t.to_rfc3339())
-                    .unwrap_or_else(|| "unknown".to_string())
-            );
-        }
-        AppAuthAction::Status => {
-            if let Some(cfg) = app_auth::AppAuthConfig::load(paths)? {
-                println!("app-auth: enabled");
-                println!("  account:  {}", cfg.account_alias);
-                println!("  interval: {}s", cfg.refresh_interval_secs);
-                println!(
-                    "  refreshed: {}",
-                    cfg.last_refreshed_at
-                        .map(|t| t.to_rfc3339())
-                        .unwrap_or_else(|| "-".to_string())
-                );
-                println!(
-                    "  expires:   {}",
-                    cfg.token_expiry
-                        .map(|t| t.to_rfc3339())
-                        .unwrap_or_else(|| "-".to_string())
-                );
-            } else {
-                println!("app-auth: disabled");
-            }
-        }
-        AppAuthAction::Disable => {
-            app_auth::disable(paths)?;
-            println!("Disabled app-auth and removed background refresher.");
-        }
-    }
-    Ok(())
-}
-
 fn require_connection(paths: &AppPaths) -> Result<ServerConnection> {
     ServerConnection::load(paths)?
-        .context("not connected to an account server (run `agyctl connect --server <URL>`)")
+        .context("not connected to a coordination server (run `agyctl connect --server <URL>`)")
 }

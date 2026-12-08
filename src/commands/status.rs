@@ -191,7 +191,7 @@ async fn render_once(paths: &AppPaths, opts: &StatusOptions) -> Result<()> {
             if total == 0 {
                 "-".to_string()
             } else {
-                format!("{total}/{}", c.snapshot.eligible_banked_resets())
+                format!("{total}/{}", c.snapshot.claimable_banked_resets())
             }
         };
         let credits_cell = c
@@ -203,9 +203,17 @@ async fn render_once(paths: &AppPaths, opts: &StatusOptions) -> Result<()> {
             "error".to_string()
         } else {
             match c.source {
-                ActiveSource::Local => "local".to_string(),
-                ActiveSource::Server => format!("server ({}L)", c.active_leases),
-                ActiveSource::Borrowed => "borrowed".to_string(),
+                ActiveSource::Local => {
+                    if c.active_leases > 0 {
+                        format!("local ({}L)", c.active_leases)
+                    } else {
+                        "local".to_string()
+                    }
+                }
+                ActiveSource::Server => match &c.reported_by_machine {
+                    Some(m) => format!("remote:{m} ({}L)", c.active_leases),
+                    None => format!("remote ({}L)", c.active_leases),
+                },
             }
         };
         let pace_cell = match opts.group {

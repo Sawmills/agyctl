@@ -1,4 +1,6 @@
-//! Storage trait and domain records for `agyctl-central`.
+//! Storage trait and metadata-only domain records for `agyctl-central`.
+//!
+//! Zero Google OAuth tokens or cross-user loans exist in this schema.
 
 pub mod memory;
 pub mod postgres;
@@ -16,7 +18,7 @@ use crate::store::PlanTier;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Encrypted server account row owned by one company user.
+/// Metadata-only account status row owned strictly by one user (zero OAuth credentials stored).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerAccountRecord {
     pub id: String,
@@ -26,8 +28,8 @@ pub struct ServerAccountRecord {
     pub label: Option<String>,
     pub identity: AccountIdentity,
     pub plan_tier: PlanTier,
-    /// Encrypted `AntigravityKeyringEnvelope` (`v1:...`).
-    pub encrypted_envelope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_by_machine: Option<String>,
     #[serde(default)]
     pub quota: QuotaSnapshot,
     pub created_at: DateTime<Utc>,
@@ -57,20 +59,7 @@ pub struct EnrollmentChallenge {
     pub expires_at: DateTime<Utc>,
 }
 
-/// Time-bounded account loan from lender to borrower with backoff policy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LoanRecord {
-    pub id: String,
-    pub account_id: String,
-    pub alias: String,
-    pub lender_user: String,
-    pub borrower_user: String,
-    pub expires_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
-}
-
-/// Soft lane/swarm lease reserving an account + quota group for a worker.
+/// Soft lane/swarm lease reserving an account + quota group for one of the user's own workers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SoftLeaseRecord {
     pub id: String,
@@ -84,7 +73,7 @@ pub struct SoftLeaseRecord {
     pub created_at: DateTime<Utc>,
 }
 
-/// Audit log record for loans, renewals, and revocations.
+/// Audit log record for syncs, renames, leases, and machine revocations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub id: String,
@@ -128,7 +117,7 @@ pub trait CentralStore: Send + Sync {
         machine_id: &str,
     ) -> BoxFuture<'_, Result<(), CentralError>>;
 
-    // Server accounts
+    // Per-user metadata-only accounts
     fn upsert_account(
         &self,
         record: ServerAccountRecord,
@@ -137,7 +126,6 @@ pub trait CentralStore: Send + Sync {
         &self,
         user: &str,
     ) -> BoxFuture<'_, Result<Vec<ServerAccountRecord>, CentralError>>;
-    fn list_all_accounts(&self) -> BoxFuture<'_, Result<Vec<ServerAccountRecord>, CentralError>>;
     fn get_account_by_alias(
         &self,
         owner_user: &str,
@@ -170,28 +158,20 @@ pub trait CentralStore: Send + Sync {
         quota: QuotaSnapshot,
     ) -> BoxFuture<'_, Result<(), CentralError>>;
 
-    // Refresh owner advisory lease
-    fn try_acquire_refresh_lease(
-        &self,
-        account_id: &str,
-    ) -> BoxFuture<'_, Result<bool, CentralError>>;
-    fn release_refresh_lease(&self, account_id: &str) -> BoxFuture<'_, Result<(), CentralError>>;
-
-    // Loans
-    fn create_loan(&self, loan: LoanRecord) -> BoxFuture<'_, Result<LoanRecord, CentralError>>;
-    fn list_loans_for_user(
-        &self,
-        user: &str,
-    ) -> BoxFuture<'_, Result<Vec<LoanRecord>, CentralError>>;
-    fn end_loan(&self, actor: &str, loan_id: &str) -> BoxFuture<'_, Result<(), CentralError>>;
-
-    // Soft swarm / multi-lane leases
+    // Soft swarm / multi-lane leases (strictly scoped to one user's own accounts)
     fn acquire_soft_lease(
         &self,
         lease: SoftLeaseRecord,
     ) -> BoxFuture<'_, Result<SoftLeaseRecord, CentralError>>;
-    fn list_active_leases(&self) -> BoxFuture<'_, Result<Vec<SoftLeaseRecord>, CentralError>>;
-    fn release_soft_lease(&self, lease_id: &str) -> BoxFuture<'_, Result<(), CentralError>>;
+    fn list_active_leases_for_user(
+        &self,
+        user: &str,
+    ) -> BoxFuture<'_, Result<Vec<SoftLeaseRecord>, CentralError>>;
+    fn release_soft_lease(
+        &self,
+        actor: &str,
+        lease_id: &str,
+    ) -> BoxFuture<'_, Result<(), CentralError>>;
 
     // Audit trail
     fn record_audit(&self, event: AuditEvent) -> BoxFuture<'_, Result<(), CentralError>>;

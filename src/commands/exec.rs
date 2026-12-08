@@ -1,17 +1,18 @@
 //! `agyctl exec` and `agyctl acp`: Run any command, Python SDK script, or IDE ACP server
-//! pinned to one account via the loopback relay without changing the active OS keyring.
+//! pinned to one account inside an isolated exec home (`~/.agyctl/exec-homes/<alias>`)
+//! without mutating the active OS keyring or intercepting TLS.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::commands::agy::resolve_lane_supplier;
-use crate::config::{AGY_CA_CERT_ENV, AppPaths, PINNED_ALIAS_ENV};
+use crate::commands::agy::resolve_local_exec_home;
+use crate::config::{AppPaths, PINNED_ALIAS_ENV};
+use crate::isolated_home::capture_rotated_token;
 use crate::quota::{QuotaDemand, SelectionPolicy};
-use crate::relay::start_relay;
 
-/// Execute `args` pinned to `account` via an ephemeral loopback relay (zero `$HOME` mutation).
+/// Execute `args` pinned to `account` via an isolated `$HOME` (`~/.agyctl/exec-homes/<alias>`).
+/// Preserves the current working directory and captures rotated tokens back to the saved profile.
 pub async fn run_exec(
     paths: &AppPaths,
     account: &str,
@@ -29,25 +30,21 @@ pub async fn run_exec(
         allow_resets: false,
         exclude_aliases: Vec::new(),
     };
-    let (alias, _source, supplier) = resolve_lane_supplier(paths, Some(account), &policy).await?;
+    let (prof, exec_home) = resolve_local_exec_home(paths, Some(account), &policy).await?;
 
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    let relay = start_relay(bind, paths.ca_dir(), paths.relay_dir(), supplier).await?;
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..]).env(PINNED_ALIAS_ENV, &prof.alias);
+    exec_home.apply_env(&mut cmd);
 
-    let status = Command::new(&args[0])
-        .args(&args[1..])
-        .env("HTTPS_PROXY", relay.proxy_url())
-        .env("https_proxy", relay.proxy_url())
-        .env(AGY_CA_CERT_ENV, &relay.ca_cert_path)
-        .env(PINNED_ALIAS_ENV, &alias)
+    let status = cmd
         .status()
         .with_context(|| format!("failed to execute `{}`", args[0]))?;
 
-    relay.shutdown();
+    capture_rotated_token(paths, &prof.alias, &exec_home);
     Ok(status.code().unwrap_or(1))
 }
 
-/// Start `agy acp` pinned to an explicit or least-loaded account for Zed, JetBrains, Xcode, etc.
+/// Start unmodified `agy acp` pinned to an explicit or least-loaded local account for IDEs.
 pub async fn run_acp(
     paths: &AppPaths,
     account: Option<&str>,
@@ -61,23 +58,17 @@ pub async fn run_acp(
         allow_resets: false,
         exclude_aliases: Vec::new(),
     };
-    let (alias, _source, supplier) = resolve_lane_supplier(paths, account, &policy).await?;
-
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    let relay = start_relay(bind, paths.ca_dir(), paths.relay_dir(), supplier).await?;
+    let (prof, exec_home) = resolve_local_exec_home(paths, account, &policy).await?;
 
     let mut full_args = vec!["acp".to_string()];
     full_args.extend_from_slice(extra_args);
 
-    let status = Command::new("agy")
-        .args(&full_args)
-        .env("HTTPS_PROXY", relay.proxy_url())
-        .env("https_proxy", relay.proxy_url())
-        .env(AGY_CA_CERT_ENV, &relay.ca_cert_path)
-        .env(PINNED_ALIAS_ENV, &alias)
-        .status()
-        .context("failed to start `agy acp`")?;
+    let mut cmd = Command::new("agy");
+    cmd.args(&full_args).env(PINNED_ALIAS_ENV, &prof.alias);
+    exec_home.apply_env(&mut cmd);
 
-    relay.shutdown();
+    let status = cmd.status().context("failed to start `agy acp`")?;
+
+    capture_rotated_token(paths, &prof.alias, &exec_home);
     Ok(status.code().unwrap_or(1))
 }

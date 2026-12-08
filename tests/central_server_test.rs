@@ -5,21 +5,50 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use tempfile::TempDir;
 
+use agyctl::auth::AuthMethod;
 use agyctl::auth::identity::AccountIdentity;
-use agyctl::auth::keyring::{KeyringBackend, MemoryKeyring};
-use agyctl::auth::{AntigravityKeyringEnvelope, AuthMethod, OAuthToken};
-use agyctl::central::app_auth::{AppAuthConfig, refresh_once};
 use agyctl::central::client::{CentralClient, ServerConnection};
-use agyctl::central::owner::RefreshOwner;
 use agyctl::central::server::{CentralAppState, build_router};
 use agyctl::central::storage::memory::MemoryStore;
 use agyctl::central::vault::VaultCipher;
 use agyctl::config::AppPaths;
-use agyctl::quota::QuotaGroup;
+use agyctl::quota::{QuotaBucket, QuotaGroup, QuotaSnapshot};
 use agyctl::store::PlanTier;
 
+fn sample_quota(gem_5h: f64, p3_5h: f64) -> QuotaSnapshot {
+    QuotaSnapshot {
+        gemini_5h: Some(QuotaBucket {
+            id: "gemini-5h".into(),
+            window: "5h".into(),
+            remaining_fraction: gem_5h,
+            reset_time: Some(Utc::now() + Duration::hours(4)),
+        }),
+        gemini_weekly: Some(QuotaBucket {
+            id: "gemini-weekly".into(),
+            window: "weekly".into(),
+            remaining_fraction: 0.85,
+            reset_time: Some(Utc::now() + Duration::days(5)),
+        }),
+        third_party_5h: Some(QuotaBucket {
+            id: "3p-5h".into(),
+            window: "5h".into(),
+            remaining_fraction: p3_5h,
+            reset_time: Some(Utc::now() + Duration::hours(4)),
+        }),
+        third_party_weekly: Some(QuotaBucket {
+            id: "3p-weekly".into(),
+            window: "weekly".into(),
+            remaining_fraction: 0.90,
+            reset_time: Some(Utc::now() + Duration::days(5)),
+        }),
+        plan_tier: PlanTier::Ultra,
+        fetched_at: Some(Utc::now()),
+        ..QuotaSnapshot::default()
+    }
+}
+
 #[tokio::test]
-async fn central_server_end_to_end_enrollment_vault_token_lease_loans_and_app_auth() {
+async fn central_server_metadata_sync_isolation_and_soft_leases() {
     let tmp = TempDir::new().unwrap();
     let paths = AppPaths::from_roots(
         tmp.path().to_path_buf(),
@@ -29,7 +58,6 @@ async fn central_server_end_to_end_enrollment_vault_token_lease_loans_and_app_au
 
     let vault = VaultCipher::generate_key_file(&tmp.path().join("vault.key")).unwrap();
     let store = Arc::new(MemoryStore::in_memory());
-    let owner = Arc::new(RefreshOwner::new(store.clone(), vault.clone(), None));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -38,7 +66,6 @@ async fn central_server_end_to_end_enrollment_vault_token_lease_loans_and_app_au
     let state = Arc::new(CentralAppState {
         store: store.clone(),
         vault,
-        owner,
         public_url: base_url.clone(),
         sso_header: "x-agyctl-sso-user".to_string(),
         sso: None,
@@ -78,19 +105,7 @@ async fn central_server_end_to_end_enrollment_vault_token_lease_loans_and_app_au
     alice_conn.save(&paths).unwrap();
     let alice = CentralClient::from_connection(&alice_conn);
 
-    // 3. Upload a Personal Google AI Ultra account (with refresh token encrypted in vault)
-    let env = AntigravityKeyringEnvelope {
-        token: OAuthToken {
-            access_token: "ya29.short-lived".into(),
-            token_type: "Bearer".into(),
-            refresh_token: "1//0secret-refresh-never-leaves-server".into(),
-            expiry: Some(Utc::now() + Duration::minutes(50)),
-            expires_in: Some(3599),
-        },
-        auth_method: "personal".into(),
-        id_token_email: "alice-ultra@gmail.com".into(),
-        writer_id: "test".into(),
-    };
+    // 3. Sync metadata-only account snapshot (zero OAuth tokens!).
     let id = AccountIdentity::new(
         Some("sub-alice-ultra".into()),
         Some("alice-ultra@gmail.com".into()),
@@ -100,44 +115,40 @@ async fn central_server_end_to_end_enrollment_vault_token_lease_loans_and_app_au
         None,
     );
     let summary = alice
-        .upsert_account(
+        .sync_account(
             "ultra-1",
             Some("main".into()),
             id,
             PlanTier::Ultra,
-            env,
+            sample_quota(0.92, 0.88),
             false,
         )
         .await
         .unwrap();
     assert_eq!(summary.alias, "ultra-1");
-
-    // 4. Leasing a token MUST strip refresh_token!
-    let leased = alice.lease_token("ultra-1").await.unwrap();
-    assert_eq!(leased.token.access_token, "ya29.short-lived");
-    assert!(
-        leased.token.refresh_token.is_empty(),
-        "refresh token must NEVER leave agyctl-central"
+    assert_eq!(
+        summary.reported_by_machine.as_deref(),
+        Some("alice-macbook")
     );
 
-    // 5. app-auth refresh writes access-only token to the shared OS keyring slot
-    let mem_keyring = MemoryKeyring::empty();
-    AppAuthConfig {
-        account_alias: "ultra-1".into(),
-        enabled_at: Utc::now(),
-        last_refreshed_at: None,
-        token_expiry: None,
-        refresh_interval_secs: 1800,
-    }
-    .save(&paths)
-    .unwrap();
-    let refreshed_cfg = refresh_once(&paths, &mem_keyring).await.unwrap();
-    assert!(refreshed_cfg.last_refreshed_at.is_some());
-    let live_kr = mem_keyring.read_active().unwrap();
-    assert_eq!(live_kr.token.access_token, "ya29.short-lived");
-    assert!(live_kr.token.refresh_token.is_empty());
+    // 4. Token-leasing & cross-user loans endpoints must NOT exist (404).
+    let no_token = http
+        .post(format!("{base_url}/v1/accounts/ultra-1/token"))
+        .bearer_auth(&alice_conn.machine_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_token.status(), reqwest::StatusCode::NOT_FOUND);
 
-    // 6. Soft swarm/lane lease acquire -> list -> release
+    let no_loans = http
+        .get(format!("{base_url}/v1/loans"))
+        .bearer_auth(&alice_conn.machine_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_loans.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 5. Soft swarm/lane lease acquire -> list -> release
     let lease = alice
         .acquire_lease(None, QuotaGroup::ThirdParty, "swarm-worker-1", 30)
         .await
@@ -147,7 +158,7 @@ async fn central_server_end_to_end_enrollment_vault_token_lease_loans_and_app_au
     alice.release_lease(&lease.id).await.unwrap();
     assert!(alice.list_leases().await.unwrap().is_empty());
 
-    // 7. Teammate loan: Alice lends ultra-1 to Bob -> Bob can lease token -> Alice ends loan
+    // 6. Strict per-user isolation: Bob sees ZERO of Alice's accounts or leases.
     let bob_start = unauth.start_enrollment("bob-devbox").await.unwrap();
     http.post(format!("{base_url}/v1/enroll/approve"))
         .header("x-agyctl-sso-user", "bob@company.com")
@@ -163,24 +174,14 @@ async fn central_server_end_to_end_enrollment_vault_token_lease_loans_and_app_au
         machine_token: bob_poll.token.unwrap(),
         connected_at: Utc::now(),
     });
-
-    let loan = alice
-        .create_loan("ultra-1", "bob@company.com", 12)
-        .await
-        .unwrap();
-    let bob_accounts = bob.list_accounts().await.unwrap();
-    assert_eq!(bob_accounts.len(), 1);
-    assert!(bob_accounts[0].borrowed);
-    let bob_tok = bob.lease_token("ultra-1").await.unwrap();
-    assert_eq!(bob_tok.token.access_token, "ya29.short-lived");
-    assert!(bob_tok.token.refresh_token.is_empty());
-
-    alice.end_loan(&loan.id).await.unwrap();
     assert!(bob.list_accounts().await.unwrap().is_empty());
+    assert!(bob.list_leases().await.unwrap().is_empty());
 
-    // 8. Web dashboard renders cleanly
+    // 7. Web dashboard renders cleanly for Alice without loans or OAuth add flows,
+    //    and never leaks Alice's accounts to Bob or unauthenticated requests.
     let dash_html = http
         .get(&base_url)
+        .header("x-agyctl-sso-user", "alice@company.com")
         .send()
         .await
         .unwrap()
@@ -189,10 +190,24 @@ async fn central_server_end_to_end_enrollment_vault_token_lease_loans_and_app_au
         .unwrap();
     assert!(dash_html.contains("agyctl-central"));
     assert!(dash_html.contains("ultra-1"));
+    assert!(dash_html.contains("zero Google OAuth tokens stored"));
+    assert!(!dash_html.contains("/accounts/add"));
+    assert!(!dash_html.contains("Lend to teammate"));
+
+    let bob_dash = http
+        .get(&base_url)
+        .header("x-agyctl-sso-user", "bob@company.com")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!bob_dash.contains("ultra-1"));
 }
 
 #[tokio::test]
-async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrollment_approval() {
+async fn central_server_sso_redirects_dashboard_and_protects_csrf_mutations() {
     let tmp = TempDir::new().unwrap();
     let vault = VaultCipher::generate_key_file(&tmp.path().join("vault.key")).unwrap();
     let secret_file = tmp.path().join("oidc-secret");
@@ -213,7 +228,6 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
     let sso = agyctl::central::sso::SsoManager::from_config_file(&sso_cfg_file, vec![]).unwrap();
 
     let store = Arc::new(MemoryStore::in_memory());
-    let owner = Arc::new(RefreshOwner::new(store.clone(), vault.clone(), None));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
@@ -221,7 +235,6 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
     let state = Arc::new(CentralAppState {
         store,
         vault: vault.clone(),
-        owner,
         public_url: base_url.clone(),
         sso_header: "x-agyctl-sso-user".to_string(),
         sso: Some(sso),
@@ -305,7 +318,7 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
         .unwrap();
     assert_eq!(unauth_partial.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-    // Authenticated `/` renders Mission Control dashboard with strict CSP & onboarding.
+    // Authenticated `/` renders dashboard with strict CSP & onboarding.
     let authed_dash = no_redirect
         .get(format!("{base_url}/"))
         .header("cookie", &cookie)
@@ -322,7 +335,7 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
     assert!(html.contains("agyctl-central"));
     assert!(html.contains("amir@sawmills.ai"));
 
-    // Upload an account via the approved machine so we can test interactive UI mutations.
+    // Sync an account via the approved machine so we can test interactive UI mutations.
     let poll = unauth.poll_enrollment(&start.code).await.unwrap();
     let amir_client = CentralClient::from_connection(&ServerConnection {
         server_url: base_url.clone(),
@@ -331,18 +344,6 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
         machine_token: poll.token.unwrap(),
         connected_at: Utc::now(),
     });
-    let env = AntigravityKeyringEnvelope {
-        token: OAuthToken {
-            access_token: "ya29.ui-test".into(),
-            token_type: "Bearer".into(),
-            refresh_token: "1//0never-exposed".into(),
-            expiry: Some(Utc::now() + Duration::minutes(45)),
-            expires_in: Some(3599),
-        },
-        auth_method: "personal".into(),
-        id_token_email: "amir-ultra@gmail.com".into(),
-        writer_id: "test".into(),
-    };
     let id = AccountIdentity::new(
         Some("sub-ui-1".into()),
         Some("amir-ultra@gmail.com".into()),
@@ -352,7 +353,14 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
         None,
     );
     amir_client
-        .upsert_account("ultra-main", None, id, PlanTier::Ultra, env, false)
+        .sync_account(
+            "ultra-main",
+            None,
+            id,
+            PlanTier::Ultra,
+            sample_quota(0.95, 0.90),
+            false,
+        )
         .await
         .unwrap();
 
@@ -386,7 +394,7 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
         .unwrap();
     assert_eq!(bad_csrf.status(), reqwest::StatusCode::FORBIDDEN);
 
-    // Valid same-origin CSRF label, rename, loan create/end, lease release, and delete work!
+    // Valid same-origin CSRF label, rename, and delete work!
     let label_resp = no_redirect
         .post(format!("{base_url}/ui/accounts/label"))
         .header("cookie", &cookie)
@@ -415,22 +423,7 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
         .unwrap();
     assert!(rename_resp.status().is_redirection());
 
-    let loan_resp = no_redirect
-        .post(format!("{base_url}/ui/loans/create"))
-        .header("cookie", &cookie)
-        .header("origin", &base_url)
-        .form(&[
-            ("csrf", "csrf_123"),
-            ("alias", "ultra-primary"),
-            ("borrower_user", "teammate@sawmills.ai"),
-            ("duration_hours", "12"),
-        ])
-        .send()
-        .await
-        .unwrap();
-    assert!(loan_resp.status().is_redirection());
-
-    // Partial refresh shows renamed account, updated label, and teammate loan (never refresh token).
+    // Partial refresh shows renamed account and updated label.
     let partial = no_redirect
         .get(format!("{base_url}/dashboard/partial"))
         .header("cookie", &cookie)
@@ -441,8 +434,6 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
     let partial_html = partial.text().await.unwrap();
     assert!(partial_html.contains("ultra-primary"));
     assert!(partial_html.contains("Primary Ultra"));
-    assert!(partial_html.contains("teammate@sawmills.ai"));
-    assert!(!partial_html.contains("1//0never-exposed"));
 
     // Soft-delete requires exact alias confirmation.
     let bad_confirm = no_redirect
@@ -474,220 +465,4 @@ async fn central_server_sso_redirects_dashboard_and_blocks_unauthenticated_enrol
         .unwrap();
     assert!(good_delete.status().is_redirection());
     assert!(amir_client.list_accounts().await.unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn central_server_browser_add_and_renew_account_oauth_flow() {
-    use axum::routing::{get, post};
-    use axum::{Json, Router};
-
-    // Mock Google OAuth token + userinfo endpoints.
-    let sub_state = Arc::new(std::sync::Mutex::new("sub-google-1".to_string()));
-    let sub_for_userinfo = Arc::clone(&sub_state);
-    let mock_router = Router::new()
-        .route(
-            "/token",
-            post(|| async {
-                Json(serde_json::json!({
-                    "access_token": "ya29.mock-access",
-                    "refresh_token": "1//0mock-refresh-secret",
-                    "expires_in": 3599,
-                    "token_type": "Bearer"
-                }))
-            }),
-        )
-        .route(
-            "/userinfo",
-            get(move || {
-                let sub = sub_for_userinfo.lock().unwrap().clone();
-                async move {
-                    Json(serde_json::json!({
-                        "id": sub,
-                        "email": "amir-ultra@gmail.com",
-                        "name": "Amir"
-                    }))
-                }
-            }),
-        );
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(mock_listener, mock_router).await;
-    });
-
-    let tmp = TempDir::new().unwrap();
-    let vault = VaultCipher::generate_key_file(&tmp.path().join("vault.key")).unwrap();
-    let store = Arc::new(MemoryStore::in_memory());
-    let oauth_cfg = agyctl::auth::oauth::OAuthClientConfig {
-        client_id: "test-agy-client.apps.googleusercontent.com".to_string(),
-        client_secret: Some("test-secret".to_string()),
-        auth_endpoint: "https://accounts.google.com/o/oauth2/auth".to_string(),
-        token_endpoint: format!("http://{mock_addr}/token"),
-        userinfo_endpoint: format!("http://{mock_addr}/userinfo"),
-        redirect_uri: "https://antigravity.google/oauth-callback".to_string(),
-    };
-    let owner = Arc::new(RefreshOwner::new(
-        store.clone(),
-        vault.clone(),
-        Some(oauth_cfg),
-    ));
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-    let vault_for_test = vault.clone();
-    let owner_for_test = owner.clone();
-    let state = Arc::new(CentralAppState {
-        store: store.clone(),
-        vault,
-        owner,
-        public_url: base_url.clone(),
-        sso_header: "x-agyctl-sso-user".to_string(),
-        sso: None,
-    });
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, build_router(state)).await;
-    });
-
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-
-    // 1. Dashboard shows Add account CTA when OAuth config is active.
-    let dash = http
-        .get(&base_url)
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(dash.contains("/accounts/add"));
-
-    // 2. GET /accounts/add renders form.
-    let add_page = http
-        .get(format!("{base_url}/accounts/add"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(add_page.status(), reqwest::StatusCode::OK);
-    assert!(
-        add_page
-            .text()
-            .await
-            .unwrap()
-            .contains("Continue to Google sign-in")
-    );
-
-    // 3. POST /accounts/add sets sealed agyctl_acct_login cookie and renders Google OAuth link.
-    let start_resp = http
-        .post(format!("{base_url}/accounts/add"))
-        .header("x-agyctl-sso-user", "amir@sawmills.ai")
-        .form(&[
-            ("csrf", "dev-local-csrf"),
-            ("alias", "ultra-web"),
-            ("label", "Web Ultra"),
-            ("auth_method", "personal"),
-        ])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(start_resp.status(), reqwest::StatusCode::OK);
-    let set_cookie = start_resp
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    assert!(set_cookie.starts_with("agyctl_acct_login="));
-    let step2_html = start_resp.text().await.unwrap();
-    assert!(step2_html.contains("accounts.google.com/o/oauth2/auth"));
-    assert!(step2_html.contains("antigravity.google"));
-
-    // 4. Complete with pasted full callback URL -> saves account in vault!
-    let done_resp = http
-        .post(format!("{base_url}/accounts/login/complete"))
-        .header("x-agyctl-sso-user", "amir@sawmills.ai")
-        .header("cookie", &set_cookie)
-        .form(&[
-            ("csrf", "dev-local-csrf"),
-            (
-                "code",
-                "https://antigravity.google/oauth-callback?code=4/0mockcode123",
-            ),
-        ])
-        .send()
-        .await
-        .unwrap();
-    assert!(done_resp.status().is_redirection());
-    let accounts = agyctl::central::storage::CentralStore::list_accounts_for_user(
-        store.as_ref(),
-        "amir@sawmills.ai",
-    )
-    .await
-    .unwrap();
-    assert_eq!(accounts.len(), 1);
-    assert_eq!(accounts[0].alias, "ultra-web");
-    assert_eq!(accounts[0].label.as_deref(), Some("Web Ultra"));
-    assert_eq!(
-        accounts[0].identity.email.as_deref(),
-        Some("amir-ultra@gmail.com")
-    );
-    assert!(
-        accounts[0].encrypted_envelope.starts_with("v1:"),
-        "browser-added accounts must store v1: vault ciphertexts"
-    );
-    // Leasing an access-only token (used by `agyctl agy`) must decrypt cleanly and strip refresh_token.
-    let leased = owner_for_test
-        .lease_access_envelope(&accounts[0])
-        .await
-        .expect("lease_access_envelope");
-    assert_eq!(leased.token.access_token, "ya29.mock-access");
-    assert!(leased.token.refresh_token.is_empty());
-    // Backward-compatibility check: legacy unprefixed `seal_json` ciphertexts also decrypt.
-    let legacy_ct = vault_for_test.seal_json(&leased).unwrap();
-    let legacy_dec = vault_for_test.decrypt_envelope(&legacy_ct).unwrap();
-    assert_eq!(legacy_dec.token.access_token, "ya29.mock-access");
-
-    // 5. Renew rejects signing into a DIFFERENT Google account (identity mismatch).
-    let renew_start = http
-        .post(format!("{base_url}/accounts/renew"))
-        .header("x-agyctl-sso-user", "amir@sawmills.ai")
-        .form(&[("csrf", "dev-local-csrf"), ("alias", "ultra-web")])
-        .send()
-        .await
-        .unwrap();
-    let renew_cookie = renew_start
-        .headers()
-        .get("set-cookie")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-
-    *sub_state.lock().unwrap() = "sub-different-person".to_string();
-    let mismatch = http
-        .post(format!("{base_url}/accounts/login/complete"))
-        .header("x-agyctl-sso-user", "amir@sawmills.ai")
-        .header("cookie", &renew_cookie)
-        .form(&[("csrf", "dev-local-csrf"), ("code", "4/0mockcode456")])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(mismatch.status(), reqwest::StatusCode::OK);
-    assert!(
-        mismatch
-            .text()
-            .await
-            .unwrap()
-            .contains("different Google account")
-    );
 }
