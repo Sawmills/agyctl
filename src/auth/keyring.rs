@@ -35,10 +35,20 @@ pub struct SystemKeyring {
     file_only: bool,
 }
 
+fn is_force_file_token_storage_env() -> bool {
+    std::env::var(crate::isolated_home::AGY_FORCE_FILE_TOKEN_STORAGE_ENV)
+        .ok()
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+}
+
 impl SystemKeyring {
     /// Create a system keyring adapter anchored at `gemini_dir` (for SSH/headless file fallback).
     pub fn new(gemini_dir: &Path) -> Self {
-        let file_only = std::env::var_os("AGYCTL_USE_FILE_KEYRING").is_some();
+        let file_only = std::env::var_os("AGYCTL_USE_FILE_KEYRING").is_some()
+            || is_force_file_token_storage_env();
         let prefer_file_fallback = file_only || std::env::var_os("SSH_CONNECTION").is_some();
         Self {
             file_fallback_path: gemini_dir

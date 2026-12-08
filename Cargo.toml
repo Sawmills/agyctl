@@ -1,6 +1,6 @@
 [package]
 name = "agyctl"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Multi-account manager, dual-bucket quota monitor, isolated profile launcher, and metadata coordination server for Google Antigravity CLI"

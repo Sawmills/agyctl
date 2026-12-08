@@ -3,15 +3,17 @@
 //!
 //! Layout for `~/.agyctl/exec-homes/<alias>/` (and `login-homes/<alias>/`):
 //! - Symlinks every top-level entry of the user's real `$HOME` except `.gemini`
-//! - Symlinks every entry of `~/.gemini` except `antigravity-cli`
-//! - Symlinks every entry of `~/.gemini/antigravity-cli` except `antigravity-oauth-token`
+//! - Symlinks every entry of `~/.gemini` except `antigravity-cli` and `jetski-standalone-oauth-token`
+//! - Symlinks every entry of `~/.gemini/antigravity-cli` except `antigravity-oauth-token`,
+//!   `oauth_token.json`, and `daemon`
 //! - Seeds `.gemini/antigravity-cli/antigravity-oauth-token` as a real `0600` file
 //! - Never replaces an entry that already exists in the isolated home
 //!
-//! Launching unmodified `agy` with `HOME=<isolated_home>` and `SSH_CONNECTION=127.0.0.1 0 127.0.0.1 22`
-//! directs `agy`'s built-in `composite_token_storage` to read and refresh only that account's
+//! Launching unmodified `agy` with `HOME=<isolated_home>` and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`
+//! directs `agy`'s built-in `compositeTokenStorage` to read and refresh only that account's
 //! `antigravity-oauth-token` file over standard TLS directly with Google while sharing conversations,
-//! skills, rules, MCP servers, `.gitconfig`, and `.ssh` seamlessly via symlinks.
+//! skills, rules, MCP servers, `.gitconfig`, and `.ssh` seamlessly via symlinks — without touching
+//! the host OS keyring (even when macOS Keychain is unlocked) and without spoofing `SSH_CONNECTION`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,9 +28,13 @@ use crate::store::ProfileStore;
 /// Official filename read by unmodified `agy` CLI when using file-based token storage.
 pub const AGY_OAUTH_TOKEN_FILE: &str = "antigravity-oauth-token";
 
-/// Marker value for `SSH_CONNECTION` so unmodified `agy` selects its built-in file token storage
-/// inside the isolated `$HOME` instead of reading/mutating the host OS keyring.
-pub const ISOLATED_SSH_CONNECTION: &str = "127.0.0.1 0 127.0.0.1 22";
+/// Official `agy` CLI environment variable (`codeassistclient.forceFileFromEnv`) that forces
+/// `compositeTokenStorage` to use `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`
+/// instead of reading or mutating the host OS keyring (macOS Keychain / Linux Secret Service).
+///
+/// Starting in `agy` 1.5.16, setting `SSH_CONNECTION` alone no longer bypasses an unlocked macOS
+/// login Keychain and also triggers SSH-specific terminal/browser fallbacks.
+pub const AGY_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 
 /// Prepared isolated home directory for running unmodified `agy` against a single profile.
 #[derive(Debug, Clone)]
@@ -42,7 +48,7 @@ impl IsolatedHome {
     /// Apply environment variables so unmodified `agy` runs isolated inside this home.
     pub fn apply_env(&self, cmd: &mut Command) {
         cmd.env("HOME", &self.home_dir)
-            .env("SSH_CONNECTION", ISOLATED_SSH_CONNECTION);
+            .env(AGY_FORCE_FILE_TOKEN_STORAGE_ENV, "1");
     }
 
     /// Read the current `antigravity-oauth-token` file from this isolated home, if present.
@@ -104,19 +110,23 @@ fn setup_symlink_tree(paths: &AppPaths, root: &Path) -> Result<IsolatedHome> {
     // 1. Symlink top-level `$HOME` entries except `.gemini` (and `.agyctl` to avoid self-recursion).
     symlink_dir_entries(&paths.home_dir, root, &[".gemini", ".agyctl"])?;
 
-    // 2. Symlink `~/.gemini` entries except `antigravity-cli`.
+    // 2. Symlink `~/.gemini` entries except `antigravity-cli` and standalone token files.
     let iso_gemini = root.join(".gemini");
     ensure_private_dir(&iso_gemini).with_context(|| format!("create {}", iso_gemini.display()))?;
-    symlink_dir_entries(&paths.gemini_dir, &iso_gemini, &["antigravity-cli"])?;
+    symlink_dir_entries(
+        &paths.gemini_dir,
+        &iso_gemini,
+        &["antigravity-cli", "jetski-standalone-oauth-token"],
+    )?;
 
-    // 3. Symlink `~/.gemini/antigravity-cli` entries except token files.
+    // 3. Symlink `~/.gemini/antigravity-cli` entries except token files and shared daemon dir.
     let iso_cli = iso_gemini.join("antigravity-cli");
     ensure_private_dir(&iso_cli).with_context(|| format!("create {}", iso_cli.display()))?;
     let real_cli = paths.agy_cli_dir();
     symlink_dir_entries(
         &real_cli,
         &iso_cli,
-        &[AGY_OAUTH_TOKEN_FILE, "oauth_token.json"],
+        &[AGY_OAUTH_TOKEN_FILE, "oauth_token.json", "daemon"],
     )?;
 
     Ok(IsolatedHome {

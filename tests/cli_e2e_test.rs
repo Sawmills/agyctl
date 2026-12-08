@@ -293,7 +293,9 @@ async fn cli_isolated_exec_home_and_metadata_only_central_e2e() {
 
     // 3. Create a stub `agy` binary on a temp PATH dir:
     //    - `agy usage --json` returns valid usage JSON with a banked reset
-    //    - everything else prints HOME, SSH_CONNECTION, HTTPS_PROXY, PIN, and ARGS
+    //    - `agy` with no args (from `agyctl login`) verifies AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+    //      and writes a fresh `antigravity-oauth-token` inside the isolated `$HOME`
+    //    - everything else prints HOME, FORCE_FILE, SSH_CONNECTION, HTTPS_PROXY, PIN, and ARGS
     let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let stub_agy = bin_dir.join("agy");
@@ -304,7 +306,14 @@ if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
   echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.82,"reset_time":"2026-12-08T00:00:00Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.91,"reset_time":"2026-12-13T00:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-5h","window":"5h","remaining_fraction":0.95},{"id":"3p-weekly","window":"weekly","remaining_fraction":0.98}]}],"bankedResets":[{"resetId":"rst-1","displayLabel":"Gemini 5h reset","bucketIds":["gemini-5h"],"claimable":true,"expireTime":"2026-12-20T00:00:00Z","remainingCount":1}]}}}'
   exit 0
 fi
-echo "HOME=$HOME SSH=$SSH_CONNECTION PROXY=$HTTPS_PROXY PIN=$AGYCTL_PINNED_ALIAS ARGS=$*"
+if [ "$#" -eq 0 ] && [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "1" ]; then
+  mkdir -p "$HOME/.gemini/antigravity-cli"
+  cat > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" <<'EOF'
+{"token":{"access_token":"ya29.login-fresh","token_type":"Bearer","refresh_token":"1//login-refresh","expiry":"2099-01-01T00:00:00Z","expires_in":3600},"auth_method":"consumer","id_token_email":"login-e2e@gmail.com","writer_id":"stub-agy"}
+EOF
+  exit 0
+fi
+echo "HOME=$HOME FORCE_FILE=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE SSH=$SSH_CONNECTION PROXY=$HTTPS_PROXY PIN=$AGYCTL_PINNED_ALIAS ARGS=$*"
 "#,
     )
     .unwrap();
@@ -323,6 +332,7 @@ echo "HOME=$HOME SSH=$SSH_CONNECTION PROXY=$HTTPS_PROXY PIN=$AGYCTL_PINNED_ALIAS
             .env("AGYCTL_HOME", &agyctl_home)
             .env("AGYCTL_GEMINI_HOME", &gemini_home)
             .env("AGYCTL_USE_FILE_KEYRING", "1")
+            .env_remove("SSH_CONNECTION")
             .env("PATH", &test_path)
             .args(args);
         cmd.output().expect("exec agyctl")
@@ -379,7 +389,7 @@ echo "HOME=$HOME SSH=$SSH_CONNECTION PROXY=$HTTPS_PROXY PIN=$AGYCTL_PINNED_ALIAS
         Some(82)
     );
 
-    // 6. `agyctl exec --account ultra-local` runs in isolated HOME with zero HTTPS_PROXY!
+    // 6. `agyctl exec --account ultra-local` runs in isolated HOME with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 and zero HTTPS_PROXY!
     let exec_out = run_cli(&[
         "exec",
         "--account",
@@ -387,7 +397,7 @@ echo "HOME=$HOME SSH=$SSH_CONNECTION PROXY=$HTTPS_PROXY PIN=$AGYCTL_PINNED_ALIAS
         "--",
         "/bin/sh",
         "-c",
-        "echo HOME=$HOME SSH=$SSH_CONNECTION PROXY=$HTTPS_PROXY PIN=$AGYCTL_PINNED_ALIAS",
+        "echo HOME=$HOME FORCE_FILE=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE SSH=$SSH_CONNECTION PROXY=$HTTPS_PROXY PIN=$AGYCTL_PINNED_ALIAS",
     ]);
     assert!(
         exec_out.status.success(),
@@ -396,10 +406,26 @@ echo "HOME=$HOME SSH=$SSH_CONNECTION PROXY=$HTTPS_PROXY PIN=$AGYCTL_PINNED_ALIAS
     );
     let exec_stdout = String::from_utf8_lossy(&exec_out.stdout);
     assert!(exec_stdout.contains("exec-homes/ultra-local"));
-    assert!(exec_stdout.contains("SSH=127.0.0.1 0 127.0.0.1 22"));
-    assert!(exec_stdout.contains("PROXY= PIN=ultra-local"));
+    assert!(exec_stdout.contains("FORCE_FILE=1"));
+    assert!(exec_stdout.contains("SSH= PROXY= PIN=ultra-local"));
 
-    // 7. `agyctl agy` passes isolated HOME + overage guard for prompts, skips --settings for subcommands.
+    // 6b. `agyctl login fresh-login` isolates `agy` via AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 and captures the token.
+    let login_out = run_cli(&["login", "fresh-login", "--local"]);
+    assert!(
+        login_out.status.success(),
+        "login failed: {}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+    let login_stdout = String::from_utf8_lossy(&login_out.stdout);
+    assert!(login_stdout.contains("Saved local profile `fresh-login`"));
+    assert!(
+        agyctl_home
+            .join("profiles")
+            .join("fresh-login.json")
+            .exists()
+    );
+
+    // 7. `agyctl agy` passes isolated HOME + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 + overage guard for prompts, skips --settings for subcommands.
     let agy_prompt = run_cli(&["agy", "--account", "ultra-local", "--", "-p", "hello"]);
     assert!(
         agy_prompt.status.success(),
@@ -408,6 +434,7 @@ echo "HOME=$HOME SSH=$SSH_CONNECTION PROXY=$HTTPS_PROXY PIN=$AGYCTL_PINNED_ALIAS
     );
     let agy_prompt_out = String::from_utf8_lossy(&agy_prompt.stdout);
     assert!(agy_prompt_out.contains("exec-homes/ultra-local"));
+    assert!(agy_prompt_out.contains("FORCE_FILE=1"));
     assert!(agy_prompt_out.contains("PROXY= PIN=ultra-local"));
     assert!(agy_prompt_out.contains("ARGS=--settings {\"useG1Credits\":false} -p hello"));
 

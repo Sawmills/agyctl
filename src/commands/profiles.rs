@@ -106,7 +106,8 @@ pub async fn run_save(
 }
 
 /// Sign in via an isolated login home (`~/.agyctl/login-homes/<alias>`) using unmodified `agy`
-/// and `SSH_CONNECTION` file-based token storage (never clobbering the user's live keyring).
+/// and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` file-based token storage (never clobbering the user's
+/// live OS keyring, even when macOS Keychain is unlocked).
 /// Saves the profile locally and optionally syncs metadata (zero tokens!) to `agyctl-central`.
 pub async fn run_login(
     paths: &AppPaths,
@@ -119,7 +120,7 @@ pub async fn run_login(
 
     println!("Launching unmodified `agy` in isolated login home for `{alias}`...");
     println!(
-        "(Using {} — your live OS keyring will not be touched.)",
+        "(Using {} — your live OS keyring will not be touched. Sign in, then exit `agy` to finish saving.)",
         login_home.home_dir.display()
     );
 
@@ -127,17 +128,21 @@ pub async fn run_login(
     login_home.apply_env(&mut cmd);
     let status = cmd.status().context("failed to spawn `agy` for login")?;
 
-    if !status.success() {
-        bail!(
-            "`agy` login exited with status {}",
-            status.code().unwrap_or(1)
-        );
-    }
-
     let isolated_keyring = SystemKeyring::file_only(login_home.token_file.clone());
-    let envelope = isolated_keyring.read_active().context(
-        "could not locate `antigravity-oauth-token` in isolated login home; complete sign-in inside `agy` and try again",
-    )?;
+    let envelope = match isolated_keyring.read_active() {
+        Ok(env) => env,
+        Err(_) if !status.success() => {
+            bail!(
+                "`agy` login exited with status {}",
+                status.code().unwrap_or(1)
+            );
+        }
+        Err(err) => {
+            return Err(err).context(
+                "could not locate `antigravity-oauth-token` in isolated login home; complete sign-in inside `agy` and try again",
+            );
+        }
+    };
 
     let email =
         (!envelope.id_token_email.trim().is_empty()).then(|| envelope.id_token_email.clone());

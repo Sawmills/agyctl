@@ -44,7 +44,7 @@ fn isolated_exec_home_seeds_token_symlinks_config_and_captures_rotation() {
         r#"{"model":"gemini-3-pro"}"#,
     )
     .unwrap();
-    // Put a different host token file to ensure it is NOT symlinked into the isolated home.
+    // Put host token files and a daemon dir to ensure none of them are symlinked into the isolated home.
     fs::write(
         gemini_home
             .join("antigravity-cli")
@@ -52,6 +52,12 @@ fn isolated_exec_home_seeds_token_symlinks_config_and_captures_rotation() {
         r#"{"id_token_email":"host@example.com"}"#,
     )
     .unwrap();
+    fs::write(
+        gemini_home.join("jetski-standalone-oauth-token"),
+        r#"{"id_token_email":"host-standalone@example.com"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(gemini_home.join("antigravity-cli").join("daemon")).unwrap();
 
     let paths = AppPaths::from_roots(home.clone(), agyctl_home, gemini_home);
     let store = ProfileStore::new(paths.clone());
@@ -93,6 +99,23 @@ fn isolated_exec_home_seeds_token_symlinks_config_and_captures_rotation() {
     let seeded = exec_home.read_token().unwrap().unwrap();
     assert_eq!(seeded.id_token_email, "work@example.com");
     assert_eq!(seeded.token.access_token, "ya29.v1");
+
+    // Standalone token file and shared daemon directory must NOT be symlinked across accounts.
+    assert!(
+        exec_home
+            .gemini_dir
+            .join("jetski-standalone-oauth-token")
+            .symlink_metadata()
+            .is_err()
+    );
+    assert!(
+        exec_home
+            .gemini_dir
+            .join("antigravity-cli")
+            .join("daemon")
+            .symlink_metadata()
+            .is_err()
+    );
 
     // Non-auth entries (.gitconfig, .ssh, .gemini/config, settings.json) are shared via symlinks.
     assert!(exec_home.home_dir.join(".gitconfig").exists());
