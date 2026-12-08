@@ -17,10 +17,10 @@ use crate::commands::load_all_candidates;
 use crate::config::{AppPaths, PINNED_ALIAS_ENV};
 use crate::isolated_home::{capture_rotated_token, provision_exec_home};
 use crate::quota::QuotaBucket;
-use crate::quota::fetch::fetch_active_via_agy_cli;
+use crate::quota::fetch::{fetch_active_via_agy_cli, fetch_profile_via_isolated_agy};
 use crate::quota::pace::format_reset_countdown;
 use crate::quota::status_json::SCHEMA_VERSION;
-use crate::store::ProfileStore;
+use crate::store::{PlanTier, ProfileStore};
 
 /// Render live dual-group usage (`Gemini` + `3P` 5h/weekly), AI credits, and banked resets
 /// strictly via unmodified `agy usage --json`.
@@ -261,8 +261,9 @@ pub async fn run_resets(paths: &AppPaths, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `agyctl reset [alias]`: Inspect banked resets on `alias` and open unmodified `agy` inside its
-/// isolated exec home so the user can claim the reset directly in `/usage`.
+/// `agyctl reset [alias]`: Launch unmodified `agy -i /usage` inside `alias`'s isolated exec home
+/// so the user lands directly on the interactive `/usage` view to apply a banked reset, then
+/// capture any rotated token and sync refreshed quota metadata on exit.
 pub async fn run_reset(paths: &AppPaths, alias: Option<&str>) -> Result<()> {
     let store = ProfileStore::new(paths.clone());
     let target_alias = if let Some(a) = alias {
@@ -282,17 +283,20 @@ pub async fn run_reset(paths: &AppPaths, alias: Option<&str>) -> Result<()> {
 
     let exec_home = provision_exec_home(paths, &prof.alias, &prof.envelope)?;
     println!(
-        "Launching unmodified `agy` for `{}` in isolated home {}.",
+        "Launching unmodified `agy -i /usage` for `{}` in isolated home {}.",
         prof.alias,
         exec_home.home_dir.display()
     );
     println!(
         "{}",
-        ansi::cyan("Run `/usage` inside `agy` to apply an eligible banked quota reset.")
+        ansi::cyan(
+            "Apply your eligible banked reset inside `/usage`, then exit `agy` to refresh quota."
+        )
     );
 
     let mut cmd = Command::new("agy");
-    cmd.env(PINNED_ALIAS_ENV, &prof.alias);
+    cmd.args(["-i", "/usage"])
+        .env(PINNED_ALIAS_ENV, &prof.alias);
     exec_home.apply_env(&mut cmd);
 
     let status = cmd
@@ -303,6 +307,40 @@ pub async fn run_reset(paths: &AppPaths, alias: Option<&str>) -> Result<()> {
     if !status.success() {
         bail!("`agy` exited with status {}", status.code().unwrap_or(1));
     }
+
+    // Refresh quota via unmodified `agy usage --json` and sync metadata if connected.
+    let latest_env = exec_home
+        .read_token()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| prof.envelope.clone());
+    if let Ok(mut snap) = fetch_profile_via_isolated_agy(paths, &prof.alias, &latest_env, false) {
+        if snap.plan_tier == PlanTier::Unknown {
+            snap.plan_tier = prof.plan_tier.clone();
+        }
+        #[cfg(feature = "central")]
+        if let Ok(Some(conn)) = crate::central::client::ServerConnection::load(paths) {
+            let client = crate::central::client::CentralClient::from_connection(&conn);
+            if client
+                .sync_account(
+                    &prof.alias,
+                    prof.label.clone(),
+                    prof.identity.clone(),
+                    snap.plan_tier.clone(),
+                    snap,
+                    false,
+                )
+                .await
+                .is_ok()
+            {
+                println!(
+                    "Synced refreshed quota metadata for `{}` -> {}.",
+                    prof.alias, conn.server_url
+                );
+            }
+        }
+    }
+
     Ok(())
 }
 

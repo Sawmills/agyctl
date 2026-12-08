@@ -417,11 +417,22 @@ echo "HOME=$HOME SSH=$SSH_CONNECTION PROXY=$HTTPS_PROXY PIN=$AGYCTL_PINNED_ALIAS
     assert!(agy_sub_out.contains("ARGS=models"));
     assert!(!agy_sub_out.contains("--settings"));
 
-    // 8. `agyctl resets --json`, `agyctl acp`, `agyctl lease`, `agyctl devices`, `agyctl audit`, `agyctl disconnect`.
+    // 8. `agyctl resets --json`, `agyctl reset`, `agyctl acp`, `agyctl lease`, `agyctl devices`, `agyctl audit`, `agyctl disconnect`.
     let resets_out = run_cli(&["resets", "--json"]);
     assert!(resets_out.status.success());
     let resets_doc: serde_json::Value = serde_json::from_slice(&resets_out.stdout).unwrap();
     assert_eq!(resets_doc["accounts"][0]["total_resets"], 1);
+
+    let reset_out = run_cli(&["reset", "ultra-local"]);
+    assert!(
+        reset_out.status.success(),
+        "reset failed: {}",
+        String::from_utf8_lossy(&reset_out.stderr)
+    );
+    let reset_stdout = String::from_utf8_lossy(&reset_out.stdout);
+    assert!(reset_stdout.contains("exec-homes/ultra-local"));
+    assert!(reset_stdout.contains("ARGS=-i /usage"));
+    assert!(reset_stdout.contains("Synced refreshed quota metadata"));
 
     let acp_out = run_cli(&["acp", "--account", "ultra-local", "--", "--stdio"]);
     assert!(acp_out.status.success());
