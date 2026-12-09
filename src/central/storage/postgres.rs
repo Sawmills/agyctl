@@ -57,8 +57,11 @@ CREATE TABLE IF NOT EXISTS agyctl_accounts (
 
 ALTER TABLE agyctl_accounts ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE agyctl_accounts ADD COLUMN IF NOT EXISTS reported_by_machine TEXT;
+ALTER TABLE agyctl_accounts ADD COLUMN IF NOT EXISTS e2ee_blob TEXT;
+ALTER TABLE agyctl_accounts ADD COLUMN IF NOT EXISTS e2ee_key_id TEXT;
+ALTER TABLE agyctl_accounts ADD COLUMN IF NOT EXISTS e2ee_updated_at TIMESTAMPTZ;
 ALTER TABLE agyctl_accounts ALTER COLUMN encrypted_envelope SET DEFAULT '';
--- Scrub any v0.1.x encrypted credential envelopes so zero Google tokens remain in Postgres.
+-- Scrub any v0.1.x server-encrypted credential envelopes so zero server-decryptable Google tokens remain in Postgres.
 UPDATE agyctl_accounts SET encrypted_envelope = '' WHERE encrypted_envelope <> '';
 
 CREATE TABLE IF NOT EXISTS agyctl_soft_leases (
@@ -193,8 +196,11 @@ fn row_to_account(row: &tokio_postgres::Row) -> Result<ServerAccountRecord, Cent
         plan_tier: serde_json::from_str(&plan_tier_str).unwrap_or(crate::store::PlanTier::Unknown),
         reported_by_machine: row.get(6),
         quota: serde_json::from_str(&quota_str).unwrap_or_default(),
-        created_at: row.get(8),
-        updated_at: row.get(9),
+        e2ee_blob: row.get(8),
+        e2ee_key_id: row.get(9),
+        e2ee_updated_at: row.get(10),
+        created_at: row.get(11),
+        updated_at: row.get(12),
     })
 }
 
@@ -405,8 +411,8 @@ impl CentralStore for PostgresStore {
             let row = c
                 .query_one(
                     "INSERT INTO agyctl_accounts
-                     (id, owner_user, alias, label, identity_json, plan_tier, encrypted_envelope, reported_by_machine, quota_json, created_at, updated_at, deleted_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, '', $7, $8, $9, $10, NULL)
+                     (id, owner_user, alias, label, identity_json, plan_tier, encrypted_envelope, reported_by_machine, quota_json, e2ee_blob, e2ee_key_id, e2ee_updated_at, created_at, updated_at, deleted_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, '', $7, $8, $9, $10, $11, $12, $13, NULL)
                      ON CONFLICT (owner_user, alias) DO UPDATE SET
                        label = COALESCE(EXCLUDED.label, agyctl_accounts.label),
                        identity_json = EXCLUDED.identity_json,
@@ -414,10 +420,14 @@ impl CentralStore for PostgresStore {
                        encrypted_envelope = '',
                        reported_by_machine = COALESCE(EXCLUDED.reported_by_machine, agyctl_accounts.reported_by_machine),
                        quota_json = EXCLUDED.quota_json,
+                       e2ee_blob = COALESCE(EXCLUDED.e2ee_blob, agyctl_accounts.e2ee_blob),
+                       e2ee_key_id = COALESCE(EXCLUDED.e2ee_key_id, agyctl_accounts.e2ee_key_id),
+                       e2ee_updated_at = COALESCE(EXCLUDED.e2ee_updated_at, agyctl_accounts.e2ee_updated_at),
                        updated_at = EXCLUDED.updated_at,
                        deleted_at = NULL
                      RETURNING id, owner_user, alias, label, identity_json::text, plan_tier,
-                               reported_by_machine, quota_json::text, created_at, updated_at",
+                               reported_by_machine, quota_json::text, e2ee_blob, e2ee_key_id, e2ee_updated_at,
+                               created_at, updated_at",
                     &[
                         &record.id,
                         &record.owner_user,
@@ -427,6 +437,9 @@ impl CentralStore for PostgresStore {
                         &tier_json,
                         &record.reported_by_machine,
                         &quota_json,
+                        &record.e2ee_blob,
+                        &record.e2ee_key_id,
+                        &record.e2ee_updated_at,
                         &record.created_at,
                         &record.updated_at,
                     ],
@@ -447,7 +460,8 @@ impl CentralStore for PostgresStore {
             let rows = c
                 .query(
                     "SELECT id, owner_user, alias, label, identity_json::text, plan_tier,
-                            reported_by_machine, quota_json::text, created_at, updated_at
+                            reported_by_machine, quota_json::text, e2ee_blob, e2ee_key_id, e2ee_updated_at,
+                            created_at, updated_at
                      FROM agyctl_accounts
                      WHERE deleted_at IS NULL AND owner_user = $1
                      ORDER BY alias ASC",
@@ -471,7 +485,8 @@ impl CentralStore for PostgresStore {
             let row = c
                 .query_opt(
                     "SELECT id, owner_user, alias, label, identity_json::text, plan_tier,
-                            reported_by_machine, quota_json::text, created_at, updated_at
+                            reported_by_machine, quota_json::text, e2ee_blob, e2ee_key_id, e2ee_updated_at,
+                            created_at, updated_at
                      FROM agyctl_accounts
                      WHERE deleted_at IS NULL AND owner_user = $1 AND alias = $2
                      LIMIT 1",
@@ -493,7 +508,8 @@ impl CentralStore for PostgresStore {
             let row = c
                 .query_opt(
                     "SELECT id, owner_user, alias, label, identity_json::text, plan_tier,
-                            reported_by_machine, quota_json::text, created_at, updated_at
+                            reported_by_machine, quota_json::text, e2ee_blob, e2ee_key_id, e2ee_updated_at,
+                            created_at, updated_at
                      FROM agyctl_accounts WHERE id = $1 AND deleted_at IS NULL",
                     &[&id],
                 )
@@ -519,7 +535,8 @@ impl CentralStore for PostgresStore {
                     "UPDATE agyctl_accounts SET alias = $1, updated_at = NOW()
                      WHERE owner_user = $2 AND alias = $3 AND deleted_at IS NULL
                      RETURNING id, owner_user, alias, label, identity_json::text, plan_tier,
-                               reported_by_machine, quota_json::text, created_at, updated_at",
+                               reported_by_machine, quota_json::text, e2ee_blob, e2ee_key_id, e2ee_updated_at,
+                               created_at, updated_at",
                     &[&new, &owner, &old],
                 )
                 .await
@@ -546,7 +563,8 @@ impl CentralStore for PostgresStore {
                     "UPDATE agyctl_accounts SET label = $1, updated_at = NOW()
                      WHERE owner_user = $2 AND alias = $3 AND deleted_at IS NULL
                      RETURNING id, owner_user, alias, label, identity_json::text, plan_tier,
-                               reported_by_machine, quota_json::text, created_at, updated_at",
+                               reported_by_machine, quota_json::text, e2ee_blob, e2ee_key_id, e2ee_updated_at,
+                               created_at, updated_at",
                     &[&label, &owner, &alias],
                 )
                 .await
@@ -570,7 +588,7 @@ impl CentralStore for PostgresStore {
             let row = c
                 .query_opt(
                     "UPDATE agyctl_accounts
-                     SET deleted_at = NOW(), encrypted_envelope = '', updated_at = NOW()
+                     SET deleted_at = NOW(), encrypted_envelope = '', e2ee_blob = NULL, e2ee_key_id = NULL, e2ee_updated_at = NULL, updated_at = NOW()
                      WHERE owner_user = $1 AND alias = $2 AND deleted_at IS NULL
                      RETURNING id",
                     &[&owner, &alias],

@@ -332,6 +332,7 @@ echo "HOME=$HOME FORCE_FILE=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE SSH=$SSH_CONNECTIO
             .env("AGYCTL_HOME", &agyctl_home)
             .env("AGYCTL_GEMINI_HOME", &gemini_home)
             .env("AGYCTL_USE_FILE_KEYRING", "1")
+            .env_remove("AGYCTL_SYNC_KEY")
             .env_remove("SSH_CONNECTION")
             .env("PATH", &test_path)
             .args(args);
@@ -487,5 +488,92 @@ echo "HOME=$HOME FORCE_FILE=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE SSH=$SSH_CONNECTIO
     assert!(run_cli(&["lease", "release", &lease_id]).status.success());
     assert!(run_cli(&["devices", "--json"]).status.success());
     assert!(run_cli(&["audit", "--json"]).status.success());
+
+    // 9. Client-side E2EE sync (`sync-key init` -> `push --all` -> second machine `sync-key set` -> `pull`).
+    let init_key = run_cli(&["sync-key", "init"]);
+    assert!(
+        init_key.status.success(),
+        "sync-key init failed: {}",
+        String::from_utf8_lossy(&init_key.stderr)
+    );
+    let show_key = run_cli(&["sync-key", "show", "--reveal"]);
+    assert!(show_key.status.success());
+    let revealed_key = String::from_utf8_lossy(&show_key.stdout).trim().to_string();
+    assert!(revealed_key.starts_with("agykey_v1_"));
+
+    let e2ee_push = run_cli(&["push", "--all"]);
+    assert!(
+        e2ee_push.status.success(),
+        "e2ee push failed: {}",
+        String::from_utf8_lossy(&e2ee_push.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&e2ee_push.stdout).contains("server cannot decrypt"),
+        "expected E2EE push output, got: {}",
+        String::from_utf8_lossy(&e2ee_push.stdout)
+    );
+
+    // Enroll a second machine (fresh AGYCTL_HOME with zero local profiles) for the same user.
+    let home2 = tmp.path().join("home-mac2");
+    let agyctl2 = home2.join(".agyctl");
+    let gemini2 = home2.join(".gemini");
+    std::fs::create_dir_all(gemini2.join("antigravity-cli")).unwrap();
+    let paths2 = AppPaths::from_roots(home2.clone(), agyctl2.clone(), gemini2.clone());
+    ServerConnection {
+        server_url: srv_url.clone(),
+        machine_token: raw_machine_token.to_string(),
+        machine_name: "cli-test-mac2".to_string(),
+        user: "amir@sawmills.ai".to_string(),
+        connected_at: Utc::now(),
+    }
+    .save(&paths2)
+    .unwrap();
+
+    let run_cli2 = |args: &[&str]| {
+        let mut cmd = Command::cargo_bin("agyctl").expect("agyctl bin");
+        cmd.env("HOME", &home2)
+            .env("AGYCTL_HOME", &agyctl2)
+            .env("AGYCTL_GEMINI_HOME", &gemini2)
+            .env("AGYCTL_USE_FILE_KEYRING", "1")
+            .env_remove("AGYCTL_SYNC_KEY")
+            .env_remove("SSH_CONNECTION")
+            .env("PATH", &test_path)
+            .args(args);
+        cmd.output().expect("exec agyctl on mac2")
+    };
+
+    // Pull without sync key fails with setup guidance.
+    assert!(!run_cli2(&["pull"]).status.success());
+
+    // Configure matching sync key on machine 2 and pull!
+    let set_key = run_cli2(&["sync-key", "set", &revealed_key]);
+    assert!(
+        set_key.status.success(),
+        "sync-key set failed: {}",
+        String::from_utf8_lossy(&set_key.stderr)
+    );
+    let pull_out = run_cli2(&["pull"]);
+    assert!(
+        pull_out.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pull_out.stderr)
+    );
+    let pull_stdout = String::from_utf8_lossy(&pull_out.stdout);
+    assert!(pull_stdout.contains("Pulled `ultra-local`"));
+    assert!(agyctl2.join("profiles").join("ultra-local.json").exists());
+
+    // Machine 2 can immediately run `agyctl exec --account ultra-local` using the pulled profile!
+    let mac2_exec = run_cli2(&[
+        "exec",
+        "--account",
+        "ultra-local",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo PIN=$AGYCTL_PINNED_ALIAS",
+    ]);
+    assert!(mac2_exec.status.success());
+    assert!(String::from_utf8_lossy(&mac2_exec.stdout).contains("PIN=ultra-local"));
+
     assert!(run_cli(&["disconnect"]).status.success());
 }

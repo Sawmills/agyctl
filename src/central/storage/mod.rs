@@ -18,7 +18,8 @@ use crate::store::PlanTier;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Metadata-only account status row owned strictly by one user (zero OAuth credentials stored).
+/// Account status row owned strictly by one user, with optional client-encrypted E2EE profile blob.
+/// The server never holds decryption keys or plaintext OAuth tokens.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerAccountRecord {
     pub id: String,
@@ -32,6 +33,15 @@ pub struct ServerAccountRecord {
     pub reported_by_machine: Option<String>,
     #[serde(default)]
     pub quota: QuotaSnapshot,
+    /// Optional client-encrypted opaque `e2ee:v1:` blob (unreadable by the server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_blob: Option<String>,
+    /// Non-secret 12-hex-char fingerprint of the client's E2EE sync key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_key_id: Option<String>,
+    /// Timestamp when `e2ee_blob` was last uploaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_updated_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

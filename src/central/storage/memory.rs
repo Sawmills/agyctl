@@ -195,14 +195,20 @@ impl CentralStore for MemoryStore {
     ) -> BoxFuture<'_, Result<ServerAccountRecord, CentralError>> {
         Box::pin(async move {
             let mut st = write_unpoisoned(&self.state);
-            if let Some(existing_id) = st
+            if let Some(prev) = st
                 .accounts
                 .values()
                 .find(|a| a.owner_user == record.owner_user && a.alias == record.alias)
-                .map(|a| a.id.clone())
+                .cloned()
             {
+                let existing_id = prev.id.clone();
                 let mut merged = record;
                 merged.id = existing_id.clone();
+                if merged.e2ee_blob.is_none() {
+                    merged.e2ee_blob = prev.e2ee_blob;
+                    merged.e2ee_key_id = prev.e2ee_key_id;
+                    merged.e2ee_updated_at = prev.e2ee_updated_at;
+                }
                 st.accounts.insert(existing_id, merged.clone());
                 self.persist_unlocked(&st)?;
                 return Ok(merged);

@@ -9,7 +9,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::identity::AccountIdentity;
-use crate::central::server::{AccountSummary, EnrollPollResponse, EnrollStartResponse};
+use crate::central::server::{
+    AccountSummary, EncryptedProfileBlob, EnrollPollResponse, EnrollStartResponse,
+};
 use crate::central::storage::{AuditEvent, MachineRecord, SoftLeaseRecord};
 use crate::config::{AppPaths, atomic_write_private};
 use crate::quota::{QuotaGroup, QuotaSnapshot};
@@ -146,8 +148,43 @@ impl CentralClient {
         parse_json_or_err(resp).await
     }
 
-    /// Sync non-secret account metadata and live quota snapshot to `agyctl-central`.
-    /// Never transmits OAuth access or refresh tokens.
+    /// Sync account metadata, live quota snapshot, and optional client-encrypted opaque `e2ee:v1:`
+    /// profile blob to `agyctl-central`. Never transmits plaintext OAuth tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sync_account_with_e2ee(
+        &self,
+        alias: &str,
+        label: Option<String>,
+        identity: AccountIdentity,
+        plan_tier: PlanTier,
+        quota: QuotaSnapshot,
+        allow_adopt: bool,
+        e2ee_blob: Option<String>,
+        e2ee_key_id: Option<String>,
+    ) -> Result<AccountSummary> {
+        let mut body = serde_json::json!({
+            "alias": alias,
+            "label": label,
+            "identity": identity,
+            "plan_tier": plan_tier,
+            "quota": quota,
+            "allow_adopt": allow_adopt,
+        });
+        if let Some(blob) = e2ee_blob {
+            body["e2ee_blob"] = serde_json::Value::String(blob);
+        }
+        if let Some(key_id) = e2ee_key_id {
+            body["e2ee_key_id"] = serde_json::Value::String(key_id);
+        }
+        let resp = self
+            .auth_req(self.http.post(self.url("/v1/accounts")))
+            .json(&body)
+            .send()
+            .await?;
+        parse_json_or_err(resp).await
+    }
+
+    /// Sync non-secret account metadata and live quota snapshot to `agyctl-central` (no E2EE blob).
     pub async fn sync_account(
         &self,
         alias: &str,
@@ -157,18 +194,29 @@ impl CentralClient {
         quota: QuotaSnapshot,
         allow_adopt: bool,
     ) -> Result<AccountSummary> {
-        let resp = self
-            .auth_req(self.http.post(self.url("/v1/accounts")))
-            .json(&serde_json::json!({
-                "alias": alias,
-                "label": label,
-                "identity": identity,
-                "plan_tier": plan_tier,
-                "quota": quota,
-                "allow_adopt": allow_adopt,
-            }))
-            .send()
-            .await?;
+        self.sync_account_with_e2ee(
+            alias,
+            label,
+            identity,
+            plan_tier,
+            quota,
+            allow_adopt,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Fetch opaque client-encrypted E2EE profile blobs owned by the authenticated user.
+    pub async fn pull_e2ee_profiles(
+        &self,
+        alias: Option<&str>,
+    ) -> Result<Vec<EncryptedProfileBlob>> {
+        let mut req = self.auth_req(self.http.get(self.url("/v1/e2ee/profiles")));
+        if let Some(a) = alias {
+            req = req.query(&[("alias", a)]);
+        }
+        let resp = req.send().await?;
         parse_json_or_err(resp).await
     }
 

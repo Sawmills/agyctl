@@ -4,6 +4,7 @@
 //! Strictly metadata-only: zero Google OAuth credentials are ever uploaded to or fetched from
 //! `agyctl-central`, and cross-user account sharing/loans are unsupported.
 
+use std::io::Read;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -12,10 +13,35 @@ use clap::Subcommand;
 use comfy_table::{Cell, Table, presets::UTF8_FULL};
 
 use crate::central::client::{CentralClient, ServerConnection};
+use crate::central::e2ee::E2eeSyncKey;
 use crate::config::AppPaths;
+use crate::error::StoreError;
 use crate::quota::fetch::fetch_profile_via_isolated_agy;
 use crate::quota::{QuotaGroup, QuotaSnapshot};
-use crate::store::{PlanTier, ProfileStore};
+use crate::store::{PlanTier, ProfileStore, SaveOptions};
+
+#[derive(Subcommand, Debug)]
+pub enum SyncKeyAction {
+    /// Generate a new 256-bit client-side E2EE sync key in `~/.agyctl/sync.key` (`0600`)
+    Init {
+        /// Overwrite an existing sync key (re-run `agyctl push --all` afterwards)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Save an existing `agykey_v1_...` sync key on this machine (pass key arg or pipe via stdin)
+    Set {
+        /// Key string (`agykey_v1_...`); omit or pass `-` to read from stdin
+        key: Option<String>,
+    },
+    /// Show sync key status and fingerprint (pass `--reveal` to print the raw key)
+    Show {
+        /// Print the full `agykey_v1_...` key for copying to another machine
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// Remove `~/.agyctl/sync.key` from this machine (reverts to metadata-only sync)
+    Remove,
+}
 
 #[derive(Subcommand, Debug)]
 pub enum LeaseAction {
@@ -106,8 +132,97 @@ pub fn run_disconnect(paths: &AppPaths, forget: bool) -> Result<()> {
     Ok(())
 }
 
-/// Push local profile quota metadata (zero OAuth tokens!) to `agyctl-central`.
-pub async fn run_push(paths: &AppPaths, alias: Option<&str>, all: bool) -> Result<()> {
+/// Manage the local client-side E2EE sync key (`~/.agyctl/sync.key`).
+pub fn run_sync_key(paths: &AppPaths, action: SyncKeyAction) -> Result<()> {
+    match action {
+        SyncKeyAction::Init { force } => {
+            if paths.sync_key_file().exists() && !force {
+                let existing = E2eeSyncKey::load(paths)?
+                    .context("existing sync.key could not be read; pass --force to replace")?;
+                bail!(
+                    "sync key already configured (key id: `{}`) at {}.\n\
+                     - Copy it to another machine with: agyctl sync-key show --reveal\n\
+                     - Replace it with: agyctl sync-key init --force",
+                    existing.key_id(),
+                    paths.sync_key_file().display()
+                );
+            }
+            let key = E2eeSyncKey::generate();
+            key.save(paths)?;
+            let encoded = key.to_encoded_string();
+            let key_id = key.key_id();
+            println!(
+                "Generated E2EE sync key (key id: `{key_id}`) at {} (0600).",
+                paths.sync_key_file().display()
+            );
+            println!("Keep this key in your password manager — `agyctl-central` never sees it:\n");
+            println!("  {encoded}\n");
+            println!("On your other machines, run:");
+            println!("  printf '%s\\n' '{encoded}' | agyctl sync-key set");
+            println!("  agyctl pull");
+        }
+        SyncKeyAction::Set { key } => {
+            let raw = match key {
+                Some(k) if k != "-" => k,
+                _ => {
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .context("read sync key from stdin")?;
+                    buf
+                }
+            };
+            let parsed = E2eeSyncKey::parse(&raw)?;
+            parsed.save(paths)?;
+            println!(
+                "Saved E2EE sync key (key id: `{}`) at {} (0600).",
+                parsed.key_id(),
+                paths.sync_key_file().display()
+            );
+            println!("Run `agyctl pull` to fetch and decrypt your synced profiles.");
+        }
+        SyncKeyAction::Show { reveal } => match E2eeSyncKey::load(paths)? {
+            Some(key) => {
+                if reveal {
+                    println!("{}", key.to_encoded_string());
+                } else {
+                    println!(
+                        "E2EE sync key configured (key id: `{}`) at {}.",
+                        key.key_id(),
+                        paths.sync_key_file().display()
+                    );
+                    println!("Pass `--reveal` to print the raw key for another machine.");
+                }
+            }
+            None => {
+                println!(
+                    "No E2EE sync key configured (metadata-only sync).\n\
+                     Run `agyctl sync-key init` on your primary machine or `agyctl sync-key set` to import one."
+                );
+            }
+        },
+        SyncKeyAction::Remove => {
+            if E2eeSyncKey::remove(paths)? {
+                println!(
+                    "Removed local E2EE sync key ({}). This machine now syncs metadata only.",
+                    paths.sync_key_file().display()
+                );
+            } else {
+                println!("No local E2EE sync key to remove.");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Push local profile quota metadata (and opaque client-encrypted E2EE profile blob if a local
+/// `sync.key` is configured and `--metadata-only` is not set) to `agyctl-central`.
+pub async fn run_push(
+    paths: &AppPaths,
+    alias: Option<&str>,
+    all: bool,
+    metadata_only: bool,
+) -> Result<()> {
     let conn = match ServerConnection::load(paths)? {
         Some(c) => c,
         None => {
@@ -141,6 +256,12 @@ pub async fn run_push(paths: &AppPaths, alias: Option<&str>, all: bool) -> Resul
         return Ok(());
     }
 
+    let sync_key = if metadata_only {
+        None
+    } else {
+        E2eeSyncKey::load(paths)?
+    };
+
     let client = CentralClient::from_connection(&conn);
     for prof in profiles {
         let snap = fetch_profile_via_isolated_agy(paths, &prof.alias, &prof.envelope, false)
@@ -153,14 +274,133 @@ pub async fn run_push(paths: &AppPaths, alias: Option<&str>, all: bool) -> Resul
         } else {
             snap.plan_tier.clone()
         };
+        let (blob, key_id) = if let Some(key) = &sync_key {
+            let mut sealed_prof = prof.clone();
+            sealed_prof.plan_tier = tier.clone();
+            (
+                Some(key.seal_profile(&conn.user, &sealed_prof)?),
+                Some(key.key_id()),
+            )
+        } else {
+            (None, None)
+        };
         client
-            .sync_account(&prof.alias, prof.label, prof.identity, tier, snap, false)
+            .sync_account_with_e2ee(
+                &prof.alias,
+                prof.label,
+                prof.identity,
+                tier,
+                snap,
+                false,
+                blob,
+                key_id.clone(),
+            )
             .await?;
+        if let Some(kid) = key_id {
+            println!(
+                "Synced metadata + E2EE profile for `{}` -> {} (key `{kid}`, server cannot decrypt)",
+                prof.alias, conn.server_url
+            );
+        } else {
+            println!(
+                "Synced metadata for `{}` -> {} (OAuth credentials stayed local)",
+                prof.alias, conn.server_url
+            );
+        }
+    }
+    if sync_key.is_none() && !metadata_only {
         println!(
-            "Synced metadata for `{}` -> {} (OAuth credentials stayed local)",
-            prof.alias, conn.server_url
+            "(Tip: run `agyctl sync-key init` to enable end-to-end encrypted cross-machine profile sync.)"
         );
     }
+    Ok(())
+}
+
+/// Fetch opaque client-encrypted E2EE profile blobs from `agyctl-central`, decrypt them locally
+/// using `~/.agyctl/sync.key`, and save them into `~/.agyctl/profiles/`.
+pub async fn run_pull(paths: &AppPaths, alias: Option<&str>, allow_adopt: bool) -> Result<()> {
+    let conn = require_connection(paths)?;
+    let sync_key = E2eeSyncKey::load(paths)?.context(
+        "no local E2EE sync key configured.\n\
+         - On your primary machine: run `agyctl sync-key show --reveal` (or `agyctl sync-key init` + `agyctl push --all`)\n\
+         - On this machine: run `agyctl sync-key set <KEY>`, then `agyctl pull`",
+    )?;
+    let local_key_id = sync_key.key_id();
+
+    let client = CentralClient::from_connection(&conn);
+    let blobs = client.pull_e2ee_profiles(alias).await?;
+    if blobs.is_empty() {
+        if let Some(target) = alias {
+            bail!(
+                "account `{target}` has no E2EE synced profile on {} yet.\n\
+                 On a machine that has `{target}` locally (with the same sync key `{local_key_id}`), run: agyctl push {target}",
+                conn.server_url
+            );
+        }
+        println!(
+            "No E2EE synced profiles found on {}.\n\
+             On your primary machine, run `agyctl push --all` after `agyctl sync-key init`.",
+            conn.server_url
+        );
+        return Ok(());
+    }
+
+    let store = ProfileStore::new(paths.clone());
+    let mut pulled = 0usize;
+    let mut up_to_date = 0usize;
+
+    for item in blobs {
+        if let Some(remote_kid) = item.e2ee_key_id.as_deref()
+            && remote_kid != local_key_id
+        {
+            bail!(
+                "E2EE sync key mismatch for `{}`: server blob was encrypted with key `{remote_kid}`, \
+                 but this machine has key `{local_key_id}`.\n\
+                 Import the matching key with `agyctl sync-key set` or re-push with `agyctl push --all`.",
+                item.alias
+            );
+        }
+
+        let payload = sync_key
+            .unseal_profile(&conn.user, &item.e2ee_blob)
+            .with_context(|| format!("decrypt E2EE profile `{}`", item.alias))?;
+        let label = item.label.or(payload.label);
+        let plan_tier = if item.plan_tier == PlanTier::Unknown {
+            payload.plan_tier
+        } else {
+            item.plan_tier
+        };
+
+        match store.save_profile(
+            &item.alias,
+            label,
+            payload.identity,
+            plan_tier,
+            payload.envelope,
+            SaveOptions {
+                allow_adopt,
+                redirect_existing: true,
+            },
+        ) {
+            Ok(saved) => {
+                pulled += 1;
+                println!(
+                    "Pulled `{}` ({}) into local store [decrypted locally with key `{local_key_id}`]",
+                    saved.alias, saved.identity
+                );
+            }
+            Err(StoreError::StaleToken { .. }) => {
+                up_to_date += 1;
+                println!(
+                    "Skipped `{}` (local token is already newer than synced copy)",
+                    item.alias
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    println!("Pull complete: {pulled} updated, {up_to_date} already up to date.");
     Ok(())
 }
 

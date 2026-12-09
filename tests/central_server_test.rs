@@ -466,3 +466,201 @@ async fn central_server_sso_redirects_dashboard_and_protects_csrf_mutations() {
     assert!(good_delete.status().is_redirection());
     assert!(amir_client.list_accounts().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn central_server_e2ee_profile_sync_is_zero_knowledge_and_user_isolated() {
+    use agyctl::auth::{AntigravityKeyringEnvelope, OAuthToken};
+    use agyctl::central::e2ee::{E2eeSyncKey, validate_opaque_e2ee_blob};
+    use agyctl::central::storage::CentralStore;
+    use agyctl::store::SavedProfile;
+
+    let tmp = TempDir::new().unwrap();
+    let vault = VaultCipher::generate_key_file(&tmp.path().join("vault.key")).unwrap();
+    let store = Arc::new(MemoryStore::in_memory());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let state = Arc::new(CentralAppState {
+        store: store.clone(),
+        vault,
+        public_url: base_url.clone(),
+        sso_header: "x-agyctl-sso-user".to_string(),
+        sso: None,
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+
+    let unauth = CentralClient::unauthenticated(&base_url);
+    let http = reqwest::Client::new();
+
+    // Helper to enroll a user's machine.
+    let enroll = |user: &str, name: &str| {
+        let unauth = unauth.clone();
+        let http = http.clone();
+        let base_url = base_url.clone();
+        let user = user.to_string();
+        let name = name.to_string();
+        async move {
+            let start = unauth.start_enrollment(&name).await.unwrap();
+            let resp = http
+                .post(format!("{base_url}/v1/enroll/approve"))
+                .header("x-agyctl-sso-user", &user)
+                .json(&serde_json::json!({ "user_code": start.user_code }))
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success());
+            let poll = unauth.poll_enrollment(&start.code).await.unwrap();
+            ServerConnection {
+                server_url: base_url,
+                user: poll.user.unwrap(),
+                machine_name: name,
+                machine_token: poll.token.unwrap(),
+                connected_at: Utc::now(),
+            }
+        }
+    };
+
+    let alice_mac1 = enroll("alice@company.com", "alice-mbp").await;
+    let alice_mac2 = enroll("alice@company.com", "alice-mini").await;
+    let bob_mac = enroll("bob@company.com", "bob-mbp").await;
+
+    let alice1 = CentralClient::from_connection(&alice_mac1);
+    let alice2 = CentralClient::from_connection(&alice_mac2);
+    let bob = CentralClient::from_connection(&bob_mac);
+
+    // 1. Client-side E2EE key generation & profile sealing.
+    let alice_key = E2eeSyncKey::generate();
+    let reparsed = E2eeSyncKey::parse(&alice_key.to_encoded_string()).unwrap();
+    assert_eq!(alice_key.key_id(), reparsed.key_id());
+
+    let profile = SavedProfile {
+        alias: "ultra-1".to_string(),
+        label: Some("Main Ultra".to_string()),
+        identity: AccountIdentity::new(
+            Some("sub-alice-ultra".into()),
+            Some("alice-ultra@gmail.com".into()),
+            Some("gmail.com".into()),
+            AuthMethod::Personal,
+            None,
+            None,
+        ),
+        plan_tier: PlanTier::Ultra,
+        envelope: AntigravityKeyringEnvelope {
+            token: OAuthToken {
+                access_token: "ya29.super-secret-access".to_string(),
+                token_type: "Bearer".to_string(),
+                refresh_token: "1//super-secret-refresh".to_string(),
+                expiry: Some(Utc::now() + Duration::hours(1)),
+                expires_in: Some(3600),
+            },
+            auth_method: "consumer".to_string(),
+            id_token_email: "alice-ultra@gmail.com".to_string(),
+            writer_id: "test".to_string(),
+        },
+        saved_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+
+    let blob = alice_key
+        .seal_profile(&alice_mac1.user, &profile)
+        .expect("seal_profile");
+    assert!(blob.starts_with("e2ee:v1:"));
+    assert!(!blob.contains("ya29.super-secret-access"));
+    assert!(!blob.contains("1//super-secret-refresh"));
+    assert!(!blob.contains("alice-ultra@gmail.com"));
+
+    // Wrong key & wrong owner AAD must fail decryption.
+    let other_key = E2eeSyncKey::generate();
+    assert!(other_key.unseal_profile(&alice_mac1.user, &blob).is_err());
+    assert!(alice_key.unseal_profile("bob@company.com", &blob).is_err());
+
+    // Server validator rejects plaintext JSON masquerading as an E2EE blob.
+    assert!(validate_opaque_e2ee_blob(r#"{"token":"ya29.leak"}"#).is_err());
+    let bad_upload = alice1
+        .sync_account_with_e2ee(
+            "ultra-1",
+            profile.label.clone(),
+            profile.identity.clone(),
+            PlanTier::Ultra,
+            sample_quota(0.9, 0.8),
+            false,
+            Some(r#"{"token":"ya29.leak"}"#.to_string()),
+            Some(alice_key.key_id()),
+        )
+        .await;
+    assert!(bad_upload.is_err());
+
+    // 2. Alice Mac 1 uploads metadata + opaque E2EE blob.
+    let summary = alice1
+        .sync_account_with_e2ee(
+            "ultra-1",
+            profile.label.clone(),
+            profile.identity.clone(),
+            PlanTier::Ultra,
+            sample_quota(0.92, 0.88),
+            false,
+            Some(blob.clone()),
+            Some(alice_key.key_id()),
+        )
+        .await
+        .unwrap();
+    assert!(summary.has_e2ee_blob);
+    assert_eq!(
+        summary.e2ee_key_id.as_deref(),
+        Some(alice_key.key_id().as_str())
+    );
+
+    // Verify stored server record holds only opaque ciphertext (zero plaintext tokens).
+    let stored = store
+        .get_account_by_alias("alice@company.com", "ultra-1")
+        .await
+        .unwrap()
+        .unwrap();
+    let stored_blob = stored.e2ee_blob.as_deref().unwrap();
+    assert!(stored_blob.starts_with("e2ee:v1:"));
+    assert!(!stored_blob.contains("1//super-secret-refresh"));
+
+    // 3. Metadata-only update from another machine MUST preserve the existing E2EE blob.
+    let meta_only = alice2
+        .sync_account(
+            "ultra-1",
+            None,
+            profile.identity.clone(),
+            PlanTier::Ultra,
+            sample_quota(0.75, 0.70),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(meta_only.has_e2ee_blob);
+
+    // 4. Rename preserves the E2EE blob and remains decryptable (AAD is bound to owner_user).
+    alice1
+        .rename_account("ultra-1", "ultra-renamed")
+        .await
+        .unwrap();
+
+    // 5. Bob cannot pull Alice's E2EE blobs.
+    assert!(bob.pull_e2ee_profiles(None).await.unwrap().is_empty());
+    assert!(bob.pull_e2ee_profiles(Some("ultra-renamed")).await.is_err());
+
+    // 6. Alice Mac 2 pulls and decrypts locally with the same sync key.
+    let pulled = alice2.pull_e2ee_profiles(None).await.unwrap();
+    assert_eq!(pulled.len(), 1);
+    assert_eq!(pulled[0].alias, "ultra-renamed");
+    let decrypted = alice_key
+        .unseal_profile(&alice_mac2.user, &pulled[0].e2ee_blob)
+        .expect("decrypt on mac2");
+    assert_eq!(
+        decrypted.envelope.token.refresh_token,
+        "1//super-secret-refresh"
+    );
+    assert_eq!(
+        decrypted.envelope.token.access_token,
+        "ya29.super-secret-access"
+    );
+}

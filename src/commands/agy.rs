@@ -151,8 +151,8 @@ pub async fn resolve_local_exec_home(
                 .as_deref()
                 .unwrap_or("another machine");
             bail!(
-                "account `{target}` is synced from `{via}` as metadata only (Google OAuth tokens never leave each machine).\n\
-                 Sign into `{target}` locally first with: agyctl login {target}"
+                "account `{target}` is synced from `{via}` but not saved locally on this machine yet.\n\
+                 Pull it with your E2EE sync key (`agyctl pull {target}`) or sign in locally (`agyctl login {target}`)."
             );
         } else {
             bail!("{}", format_unknown_alias(target, &local_aliases));

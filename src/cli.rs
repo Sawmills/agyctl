@@ -285,18 +285,42 @@ enum Commands {
         forget: bool,
     },
     #[cfg(feature = "central")]
-    /// Push local quota metadata to `agyctl-central` (OAuth tokens always stay local)
+    /// Push local quota metadata (and client-encrypted E2EE profiles when `sync.key` is configured)
     #[command(
         alias = "migrate",
-        after_help = "Examples:\n  agyctl push --all                           Sync quota metadata for all local profiles\n  agyctl push work                            Sync quota metadata for `work` only"
+        after_help = "Examples:\n  agyctl push --all                           Sync metadata (+ E2EE blobs if sync-key is configured)\n  agyctl push work                            Sync `work` only\n  agyctl push --all --metadata-only           Sync quota metadata only (skip E2EE profile blobs)"
     )]
     Push {
         /// Optional single local profile alias to sync (or pass `--all`)
         #[arg(conflicts_with = "all")]
         alias: Option<String>,
-        /// Sync metadata for every saved local profile
+        /// Sync every saved local profile
         #[arg(long)]
         all: bool,
+        /// Sync quota metadata only even when a local E2EE sync key is configured
+        #[arg(long)]
+        metadata_only: bool,
+    },
+    #[cfg(feature = "central")]
+    /// Pull and decrypt E2EE synced profiles from `agyctl-central` into `~/.agyctl/profiles/`
+    #[command(
+        after_help = "Examples:\n  agyctl pull                                 Pull and decrypt all E2EE synced profiles\n  agyctl pull work                            Pull and decrypt only `work`"
+    )]
+    Pull {
+        /// Optional single profile alias to pull (omit to pull all E2EE synced profiles)
+        alias: Option<String>,
+        /// Allow adopting an existing local profile with incomplete identity metadata
+        #[arg(long)]
+        allow_adopt: bool,
+    },
+    #[cfg(feature = "central")]
+    /// Manage the local client-side E2EE sync key (`~/.agyctl/sync.key`, never sent to the server)
+    #[command(
+        after_help = "Examples:\n  agyctl sync-key init                        Generate a new 256-bit E2EE sync key on your primary machine\n  agyctl sync-key show --reveal               Print your sync key to copy to another machine\n  agyctl sync-key set <KEY>                   Import the sync key on another machine"
+    )]
+    SyncKey {
+        #[command(subcommand)]
+        action: commands::central::SyncKeyAction,
     },
     #[cfg(feature = "central")]
     /// List or revoke enrolled machines on `agyctl-central`
@@ -521,9 +545,19 @@ pub async fn run() -> Result<i32> {
         #[cfg(feature = "central")]
         Commands::Disconnect { forget } => commands::central::run_disconnect(&paths, forget)?,
         #[cfg(feature = "central")]
-        Commands::Push { alias, all } => {
-            commands::central::run_push(&paths, alias.as_deref(), all).await?;
+        Commands::Push {
+            alias,
+            all,
+            metadata_only,
+        } => {
+            commands::central::run_push(&paths, alias.as_deref(), all, metadata_only).await?;
         }
+        #[cfg(feature = "central")]
+        Commands::Pull { alias, allow_adopt } => {
+            commands::central::run_pull(&paths, alias.as_deref(), allow_adopt).await?;
+        }
+        #[cfg(feature = "central")]
+        Commands::SyncKey { action } => commands::central::run_sync_key(&paths, action)?,
         #[cfg(feature = "central")]
         Commands::Devices { revoke, json } => {
             commands::central::run_devices(&paths, revoke, json).await?

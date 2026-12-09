@@ -78,27 +78,46 @@ pub async fn run_save(
     store.set_active_pointer(&saved.alias, ActiveSource::Local, "save")?;
     println!("Saved local profile `{}` ({})", saved.alias, saved.identity);
 
-    // Best-effort metadata-only sync to `agyctl-central` if connected (zero OAuth tokens).
+    // Best-effort sync to `agyctl-central` if connected (includes client-encrypted E2EE blob if local sync key is configured).
     #[cfg(feature = "central")]
     if let Ok(Some(conn)) = crate::central::client::ServerConnection::load(paths) {
         let client = crate::central::client::CentralClient::from_connection(&conn);
         let snap = live_snap.unwrap_or_default();
+        let sync_key = crate::central::e2ee::E2eeSyncKey::load(paths)
+            .ok()
+            .flatten();
+        let (blob, key_id) = match sync_key {
+            Some(ref key) => match key.seal_profile(&conn.user, &saved) {
+                Ok(b) => (Some(b), Some(key.key_id())),
+                Err(_) => (None, None),
+            },
+            None => (None, None),
+        };
         if client
-            .sync_account(
+            .sync_account_with_e2ee(
                 &saved.alias,
                 saved.label.clone(),
                 saved.identity.clone(),
                 saved.plan_tier.clone(),
                 snap,
                 allow_adopt,
+                blob,
+                key_id.clone(),
             )
             .await
             .is_ok()
         {
-            println!(
-                "Synced quota metadata for `{}` -> {} (credentials stayed local)",
-                saved.alias, conn.server_url
-            );
+            if let Some(kid) = key_id {
+                println!(
+                    "Synced metadata + E2EE profile for `{}` -> {} (key `{kid}`, server cannot decrypt)",
+                    saved.alias, conn.server_url
+                );
+            } else {
+                println!(
+                    "Synced quota metadata for `{}` -> {} (credentials stayed local)",
+                    saved.alias, conn.server_url
+                );
+            }
         }
     }
 
@@ -183,22 +202,41 @@ pub async fn run_login(
     if !local_only && let Ok(Some(conn)) = crate::central::client::ServerConnection::load(paths) {
         let client = crate::central::client::CentralClient::from_connection(&conn);
         let snap = live_snap.unwrap_or_default();
+        let sync_key = crate::central::e2ee::E2eeSyncKey::load(paths)
+            .ok()
+            .flatten();
+        let (blob, key_id) = match sync_key {
+            Some(ref key) => match key.seal_profile(&conn.user, &saved) {
+                Ok(b) => (Some(b), Some(key.key_id())),
+                Err(_) => (None, None),
+            },
+            None => (None, None),
+        };
         if client
-            .sync_account(
+            .sync_account_with_e2ee(
                 &saved.alias,
                 saved.label.clone(),
                 saved.identity.clone(),
                 saved.plan_tier.clone(),
                 snap,
                 allow_adopt,
+                blob,
+                key_id.clone(),
             )
             .await
             .is_ok()
         {
-            println!(
-                "Synced metadata for `{}` -> {} (credentials stay local)",
-                saved.alias, conn.server_url
-            );
+            if let Some(kid) = key_id {
+                println!(
+                    "Synced metadata + E2EE profile for `{}` -> {} (key `{kid}`, server cannot decrypt)",
+                    saved.alias, conn.server_url
+                );
+            } else {
+                println!(
+                    "Synced metadata for `{}` -> {} (credentials stay local)",
+                    saved.alias, conn.server_url
+                );
+            }
         }
     }
 
@@ -275,7 +313,7 @@ pub async fn run_use(
 
     let known: Vec<String> = store.list()?.into_iter().map(|p| p.alias).collect();
     bail!(
-        "{}\nNote: `agyctl use` only switches local profiles (OAuth tokens stay local on each machine). Sign in locally with `agyctl login {target_alias}`.",
+        "{}\nNote: `agyctl use` only switches local profiles. Pull an E2EE synced profile with `agyctl pull {target_alias}` or sign in locally with `agyctl login {target_alias}`.",
         format_unknown_alias(&target_alias, &known)
     );
 }

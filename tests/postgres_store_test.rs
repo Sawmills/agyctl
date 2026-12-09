@@ -60,6 +60,9 @@ async fn postgres_store_full_roundtrip() {
         plan_tier: PlanTier::Pro,
         quota: quota.clone(),
         reported_by_machine: Some("macbook-pg".to_string()),
+        e2ee_blob: Some("e2ee:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string()),
+        e2ee_key_id: Some("0123456789ab".to_string()),
+        e2ee_updated_at: Some(now),
         created_at: now,
         updated_at: now,
     };

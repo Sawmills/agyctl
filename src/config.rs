@@ -81,6 +81,10 @@ impl AppPaths {
         self.agyctl_dir.join("connection.json")
     }
 
+    pub fn sync_key_file(&self) -> PathBuf {
+        self.agyctl_dir.join("sync.key")
+    }
+
     pub fn store_lock_file(&self) -> PathBuf {
         self.agyctl_dir.join("store.lock")
     }

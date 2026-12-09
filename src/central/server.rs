@@ -19,6 +19,7 @@ use crate::central::dashboard::{
     DashboardContext, DashboardSnapshot, SCRIPT_JS, STYLE_CSS, render_dashboard_html,
     render_dashboard_partial,
 };
+use crate::central::e2ee::{validate_e2ee_key_id, validate_opaque_e2ee_blob};
 use crate::central::sso::{
     OIDC_COOKIE_NAME, SESSION_COOKIE_NAME, SsoManager, clear_cookie, encode_query_component,
     sanitize_next,
@@ -87,11 +88,12 @@ pub fn build_router(state: Arc<CentralAppState>) -> Router {
         .route("/v1/enroll/approve", post(enroll_approve))
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/{id}", delete(revoke_device))
-        // Per-user metadata-only accounts (zero OAuth tokens)
+        // Per-user metadata + optional opaque client-encrypted E2EE profile blobs
         .route("/v1/accounts", get(list_accounts).post(sync_account))
         .route("/v1/accounts/{alias}", delete(delete_account))
         .route("/v1/accounts/{alias}/rename", post(rename_account))
         .route("/v1/accounts/{alias}/label", post(label_account))
+        .route("/v1/e2ee/profiles", get(list_e2ee_profiles))
         // Per-user audit log & swarm soft-leases
         .route("/v1/audit", get(list_audit))
         .route("/v1/leases", get(list_leases).post(acquire_lease))
@@ -859,7 +861,7 @@ async fn revoke_device(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Metadata-only account summary returned to enrolled machines (zero OAuth tokens).
+/// Account summary returned to enrolled machines (never includes ciphertext blobs).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountSummary {
     pub id: String,
@@ -872,6 +874,97 @@ pub struct AccountSummary {
     pub reported_by_machine: Option<String>,
     pub quota: QuotaSnapshot,
     pub active_leases: usize,
+    #[serde(default)]
+    pub has_e2ee_blob: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_key_id: Option<String>,
+}
+
+/// Client-encrypted E2EE profile blob returned by `GET /v1/e2ee/profiles` strictly to the owner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedProfileBlob {
+    pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub identity: AccountIdentity,
+    pub plan_tier: PlanTier,
+    pub e2ee_blob: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2ee_updated_at: Option<chrono::DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_by_machine: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct E2eeListQuery {
+    alias: Option<String>,
+}
+
+async fn list_e2ee_profiles(
+    State(st): State<Arc<CentralAppState>>,
+    headers: HeaderMap,
+    Query(query): Query<E2eeListQuery>,
+) -> Result<Json<Vec<EncryptedProfileBlob>>, CentralError> {
+    let machine = authenticate(&st, &headers).await?;
+    let accounts = if let Some(alias) = query.alias.as_deref() {
+        match st
+            .store
+            .get_account_by_alias(&machine.owner_user, alias)
+            .await?
+        {
+            Some(acc) => vec![acc],
+            None => {
+                return Err(CentralError::NotFound(format!(
+                    "account `{alias}` not found"
+                )));
+            }
+        }
+    } else {
+        st.store.list_accounts_for_user(&machine.owner_user).await?
+    };
+
+    let blobs: Vec<EncryptedProfileBlob> = accounts
+        .into_iter()
+        .filter_map(|a| {
+            let blob = a.e2ee_blob?;
+            Some(EncryptedProfileBlob {
+                alias: a.alias,
+                label: a.label,
+                identity: a.identity,
+                plan_tier: a.plan_tier,
+                e2ee_blob: blob,
+                e2ee_key_id: a.e2ee_key_id,
+                e2ee_updated_at: a.e2ee_updated_at,
+                reported_by_machine: a.reported_by_machine,
+            })
+        })
+        .collect();
+
+    if !blobs.is_empty() {
+        let target = query
+            .alias
+            .clone()
+            .unwrap_or_else(|| format!("{} profile(s)", blobs.len()));
+        let _ = st
+            .store
+            .record_audit(AuditEvent {
+                id: Uuid::new_v4().to_string(),
+                timestamp: Utc::now(),
+                actor: machine.owner_user,
+                action: "account.pull".to_string(),
+                target,
+                detail: format!(
+                    "fetched {} opaque E2EE blob(s) to {}",
+                    blobs.len(),
+                    machine.name
+                ),
+            })
+            .await;
+    }
+
+    Ok(Json(blobs))
 }
 
 async fn list_accounts(
@@ -898,6 +991,8 @@ async fn list_accounts(
                 reported_by_machine: a.reported_by_machine,
                 quota: a.quota,
                 active_leases,
+                has_e2ee_blob: a.e2ee_blob.is_some(),
+                e2ee_key_id: a.e2ee_key_id,
             }
         })
         .collect();
@@ -916,6 +1011,12 @@ pub struct SyncAccountRequest {
     pub quota: QuotaSnapshot,
     #[serde(default)]
     pub allow_adopt: bool,
+    /// Optional client-encrypted opaque `e2ee:v1:` profile blob.
+    #[serde(default)]
+    pub e2ee_blob: Option<String>,
+    /// Non-secret 12-hex-char fingerprint of the client key that sealed `e2ee_blob`.
+    #[serde(default)]
+    pub e2ee_key_id: Option<String>,
 }
 
 async fn sync_account(
@@ -926,11 +1027,20 @@ async fn sync_account(
     let machine = authenticate(&st, &headers).await?;
     validate_alias(&req.alias).map_err(|e| CentralError::Conflict(e.to_string()))?;
 
+    if let Some(blob) = req.e2ee_blob.as_deref() {
+        validate_opaque_e2ee_blob(blob)?;
+    }
+    if let Some(key_id) = req.e2ee_key_id.as_deref() {
+        validate_e2ee_key_id(key_id)?;
+    }
+    let has_incoming_blob = req.e2ee_blob.is_some();
+
     let existing = st
         .store
         .get_account_by_alias(&machine.owner_user, &req.alias)
         .await?;
     let now = Utc::now();
+    let e2ee_updated_at = has_incoming_blob.then_some(now);
     let record = if let Some(prev) = existing {
         verify_replacement(&req.alias, &prev.identity, &req.identity, req.allow_adopt)
             .map_err(|e| CentralError::Conflict(e.to_string()))?;
@@ -947,6 +1057,9 @@ async fn sync_account(
             },
             reported_by_machine: Some(machine.name.clone()),
             quota: req.quota,
+            e2ee_blob: req.e2ee_blob.or(prev.e2ee_blob),
+            e2ee_key_id: req.e2ee_key_id.or(prev.e2ee_key_id),
+            e2ee_updated_at: e2ee_updated_at.or(prev.e2ee_updated_at),
             created_at: prev.created_at,
             updated_at: now,
         }
@@ -960,12 +1073,23 @@ async fn sync_account(
             plan_tier: req.plan_tier,
             reported_by_machine: Some(machine.name.clone()),
             quota: req.quota,
+            e2ee_blob: req.e2ee_blob,
+            e2ee_key_id: req.e2ee_key_id,
+            e2ee_updated_at,
             created_at: now,
             updated_at: now,
         }
     };
 
     let saved = st.store.upsert_account(record).await?;
+    let audit_detail = if has_incoming_blob {
+        format!(
+            "metadata + opaque E2EE profile synced from {}",
+            machine.name
+        )
+    } else {
+        format!("quota metadata synced from {}", machine.name)
+    };
     let _ = st
         .store
         .record_audit(AuditEvent {
@@ -974,7 +1098,7 @@ async fn sync_account(
             actor: machine.owner_user,
             action: "account.sync".to_string(),
             target: saved.alias.clone(),
-            detail: format!("quota metadata synced from {}", machine.name),
+            detail: audit_detail,
         })
         .await;
 
@@ -988,6 +1112,8 @@ async fn sync_account(
         reported_by_machine: saved.reported_by_machine,
         quota: saved.quota,
         active_leases: 0,
+        has_e2ee_blob: saved.e2ee_blob.is_some(),
+        e2ee_key_id: saved.e2ee_key_id,
     }))
 }
 
@@ -1039,6 +1165,8 @@ async fn rename_account(
         reported_by_machine: saved.reported_by_machine,
         quota: saved.quota,
         active_leases: 0,
+        has_e2ee_blob: saved.e2ee_blob.is_some(),
+        e2ee_key_id: saved.e2ee_key_id,
     }))
 }
 
@@ -1068,6 +1196,8 @@ async fn label_account(
         reported_by_machine: saved.reported_by_machine,
         quota: saved.quota,
         active_leases: 0,
+        has_e2ee_blob: saved.e2ee_blob.is_some(),
+        e2ee_key_id: saved.e2ee_key_id,
     }))
 }
 
