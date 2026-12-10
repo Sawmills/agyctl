@@ -19,7 +19,7 @@ use crate::isolated_home::provision_login_home;
 use crate::quota::fetch::{fetch_active_via_agy_cli, fetch_profile_via_isolated_agy};
 use crate::quota::status_json::{SCHEMA_VERSION, WhoamiDocument};
 use crate::quota::{QuotaDemand, SelectionPolicy, select_best_account};
-use crate::store::{ActiveSource, PlanTier, ProfileStore, SaveOptions};
+use crate::store::{ActiveSource, PlanTier, ProfileStore, SaveOptions, infer_alias_from_email};
 
 /// Capture the currently active OS keyring / SSH file session into `~/.agyctl/profiles/`.
 /// Never calls Google OAuth APIs directly; plan tier is read via unmodified `agy usage --json`.
@@ -49,9 +49,15 @@ pub async fn run_save(
         None,
     );
 
+    let store = ProfileStore::new(paths.clone());
+    let existing_profiles = store.list().unwrap_or_default();
     let target_alias = alias
         .map(str::to_string)
-        .or_else(|| email.clone())
+        .or_else(|| {
+            email
+                .as_deref()
+                .and_then(|e| infer_alias_from_email(e, &identity, &existing_profiles))
+        })
         .context(
             "could not infer alias from email; pass an explicit alias: `agyctl save <alias>`",
         )?;
@@ -62,7 +68,6 @@ pub async fn run_save(
         .map(|s| s.plan_tier.clone())
         .unwrap_or(PlanTier::Unknown);
 
-    let store = ProfileStore::new(paths.clone());
     let saved = store.save_profile(
         &target_alias,
         label,
@@ -93,7 +98,7 @@ pub async fn run_save(
             },
             None => (None, None),
         };
-        if client
+        if let Ok(summary) = client
             .sync_account_with_e2ee(
                 &saved.alias,
                 saved.label.clone(),
@@ -105,16 +110,23 @@ pub async fn run_save(
                 key_id.clone(),
             )
             .await
-            .is_ok()
         {
+            if saved.plan_tier == PlanTier::Unknown && summary.plan_tier != PlanTier::Unknown {
+                let _ = store.set_plan_tier(&saved.alias, summary.plan_tier.clone());
+            }
+            let alias_note = if summary.alias != saved.alias {
+                format!(" [merged into existing server alias `{}`]", summary.alias)
+            } else {
+                String::new()
+            };
             if let Some(kid) = key_id {
                 println!(
-                    "Synced metadata + E2EE profile for `{}` -> {} (key `{kid}`, server cannot decrypt)",
+                    "Synced metadata + E2EE profile for `{}` -> {} (key `{kid}`, server cannot decrypt){alias_note}",
                     saved.alias, conn.server_url
                 );
             } else {
                 println!(
-                    "Synced quota metadata for `{}` -> {} (credentials stayed local)",
+                    "Synced quota metadata for `{}` -> {} (credentials stayed local){alias_note}",
                     saved.alias, conn.server_url
                 );
             }
@@ -212,7 +224,7 @@ pub async fn run_login(
             },
             None => (None, None),
         };
-        if client
+        if let Ok(summary) = client
             .sync_account_with_e2ee(
                 &saved.alias,
                 saved.label.clone(),
@@ -224,16 +236,23 @@ pub async fn run_login(
                 key_id.clone(),
             )
             .await
-            .is_ok()
         {
+            if saved.plan_tier == PlanTier::Unknown && summary.plan_tier != PlanTier::Unknown {
+                let _ = store.set_plan_tier(&saved.alias, summary.plan_tier.clone());
+            }
+            let alias_note = if summary.alias != saved.alias {
+                format!(" [merged into existing server alias `{}`]", summary.alias)
+            } else {
+                String::new()
+            };
             if let Some(kid) = key_id {
                 println!(
-                    "Synced metadata + E2EE profile for `{}` -> {} (key `{kid}`, server cannot decrypt)",
+                    "Synced metadata + E2EE profile for `{}` -> {} (key `{kid}`, server cannot decrypt){alias_note}",
                     saved.alias, conn.server_url
                 );
             } else {
                 println!(
-                    "Synced metadata for `{}` -> {} (credentials stay local)",
+                    "Synced metadata for `{}` -> {} (credentials stay local){alias_note}",
                     saved.alias, conn.server_url
                 );
             }

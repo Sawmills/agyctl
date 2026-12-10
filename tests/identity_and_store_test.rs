@@ -182,4 +182,71 @@ fn store_enforces_composite_identity_freshness_and_offline_switch() {
         store.read_active_pointer().unwrap().unwrap().alias,
         "ultra-main"
     );
+
+    // Persisting a known plan_tier onto an Unknown profile works cleanly.
+    let updated_tier = store.set_plan_tier("ultra-main", PlanTier::Pro).unwrap();
+    assert_eq!(updated_tier.plan_tier, PlanTier::Pro);
+    assert_eq!(store.get("ultra-main").unwrap().plan_tier, PlanTier::Pro);
+}
+
+#[test]
+fn infer_alias_prefers_short_prefix_reuses_existing_and_disambiguates_domain() {
+    use agyctl::store::infer_alias_from_email;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_roots(
+        tmp.path().to_path_buf(),
+        tmp.path().join(".agyctl"),
+        tmp.path().join(".gemini"),
+    );
+    let store = ProfileStore::new(paths);
+
+    let id_gmail = AccountIdentity::new(
+        None,
+        Some("amirjak@gmail.com".into()),
+        Some("gmail.com".into()),
+        AuthMethod::Personal,
+        None,
+        None,
+    );
+    assert_eq!(
+        infer_alias_from_email("amirjak@gmail.com", &id_gmail, &[]).as_deref(),
+        Some("amirjak")
+    );
+
+    // Once saved under a custom alias, re-saving the same identity reuses that alias.
+    store
+        .save_profile(
+            "work-main",
+            None,
+            id_gmail.clone(),
+            PlanTier::Ultra,
+            make_envelope("amirjak@gmail.com", "tok-1", "ref-1", 60),
+            SaveOptions {
+                allow_adopt: false,
+                redirect_existing: false,
+            },
+        )
+        .unwrap();
+    let existing = store.list().unwrap();
+    assert_eq!(
+        infer_alias_from_email("amirjak@gmail.com", &id_gmail, &existing).as_deref(),
+        Some("work-main")
+    );
+
+    // When `amirjak` is taken by gmail, a distinct account with the same prefix gets `amirjak-sawmills`.
+    store.rename("work-main", "amirjak").unwrap();
+    let existing = store.list().unwrap();
+    let id_work = AccountIdentity::new(
+        None,
+        Some("amirjak@sawmills.ai".into()),
+        Some("sawmills.ai".into()),
+        AuthMethod::Business,
+        None,
+        None,
+    );
+    assert_eq!(
+        infer_alias_from_email("amirjak@sawmills.ai", &id_work, &existing).as_deref(),
+        Some("amirjak-sawmills")
+    );
 }

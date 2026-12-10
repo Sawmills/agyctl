@@ -284,26 +284,34 @@ pub async fn run_push(
         } else {
             (None, None)
         };
-        client
+        let summary = client
             .sync_account_with_e2ee(
                 &prof.alias,
                 prof.label,
                 prof.identity,
-                tier,
+                tier.clone(),
                 snap,
                 false,
                 blob,
                 key_id.clone(),
             )
             .await?;
+        if prof.plan_tier == PlanTier::Unknown && summary.plan_tier != PlanTier::Unknown {
+            let _ = store.set_plan_tier(&prof.alias, summary.plan_tier.clone());
+        }
+        let alias_note = if summary.alias != prof.alias {
+            format!(" [merged into existing server alias `{}`]", summary.alias)
+        } else {
+            String::new()
+        };
         if let Some(kid) = key_id {
             println!(
-                "Synced metadata + E2EE profile for `{}` -> {} (key `{kid}`, server cannot decrypt)",
+                "Synced metadata + E2EE profile for `{}` -> {} (key `{kid}`, server cannot decrypt){alias_note}",
                 prof.alias, conn.server_url
             );
         } else {
             println!(
-                "Synced metadata for `{}` -> {} (OAuth credentials stayed local)",
+                "Synced metadata for `{}` -> {} (OAuth credentials stayed local){alias_note}",
                 prof.alias, conn.server_url
             );
         }

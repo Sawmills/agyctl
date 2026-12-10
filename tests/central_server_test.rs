@@ -663,4 +663,106 @@ async fn central_server_e2ee_profile_sync_is_zero_knowledge_and_user_isolated() 
         decrypted.envelope.token.access_token,
         "ya29.super-secret-access"
     );
+
+    // 7. Identity deduplication: syncing the same Google account under a different alias
+    //    (e.g. `alice-ultra@gmail.com` with `PlanTier::Unknown`) merges onto `ultra-renamed`
+    //    and preserves its `Ultra` tier instead of creating a duplicate row.
+    let dedup = alice2
+        .sync_account(
+            "alice-ultra@gmail.com",
+            None,
+            profile.identity.clone(),
+            PlanTier::Unknown,
+            sample_quota(0.61, 0.72),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dedup.alias, "ultra-renamed");
+    assert_eq!(dedup.plan_tier, PlanTier::Ultra);
+    assert_eq!(alice1.list_accounts().await.unwrap().len(), 1);
+}
+
+#[test]
+fn dashboard_recommendation_prefers_fresh_account_over_stale_snapshot() {
+    use agyctl::central::dashboard::{DashboardContext, DashboardSnapshot, render_dashboard_html};
+    use agyctl::central::storage::ServerAccountRecord;
+
+    let now = Utc::now();
+    let mut stale_quota = sample_quota(0.98, 1.0);
+    stale_quota.fetched_at = Some(now - Duration::hours(17));
+    let mut fresh_quota = sample_quota(0.76, 1.0);
+    fresh_quota.fetched_at = Some(now - Duration::minutes(1));
+
+    let accounts = vec![
+        ServerAccountRecord {
+            id: "id-stale".into(),
+            owner_user: "dev@example.com".into(),
+            alias: "stale-ghost".into(),
+            label: None,
+            identity: AccountIdentity::new(
+                None,
+                Some("stale@example.com".into()),
+                None,
+                AuthMethod::Personal,
+                None,
+                None,
+            ),
+            plan_tier: PlanTier::Ultra,
+            reported_by_machine: Some("old-mac".into()),
+            quota: stale_quota,
+            e2ee_blob: None,
+            e2ee_key_id: None,
+            e2ee_updated_at: None,
+            created_at: now - Duration::days(2),
+            updated_at: now - Duration::hours(17),
+        },
+        ServerAccountRecord {
+            id: "id-fresh".into(),
+            owner_user: "dev@example.com".into(),
+            alias: "fresh-active".into(),
+            label: None,
+            identity: AccountIdentity::new(
+                None,
+                Some("fresh@example.com".into()),
+                None,
+                AuthMethod::Personal,
+                None,
+                None,
+            ),
+            plan_tier: PlanTier::Ultra,
+            reported_by_machine: Some("mac-mini".into()),
+            quota: fresh_quota,
+            e2ee_blob: None,
+            e2ee_key_id: None,
+            e2ee_updated_at: None,
+            created_at: now - Duration::days(2),
+            updated_at: now - Duration::minutes(1),
+        },
+    ];
+
+    let snap = DashboardSnapshot {
+        accounts: &accounts,
+        leases: &[],
+        machines: &[],
+        audit: &[],
+        store_mode: "memory",
+        public_url: "https://agyctl.example.com",
+        server_time: now,
+    };
+    let ctx = DashboardContext {
+        signed_in_user: Some("dev@example.com"),
+        csrf_token: "csrf",
+        enroll_code: None,
+        enroll_machine_name: None,
+        notice: None,
+        error: None,
+    };
+
+    let html = render_dashboard_html(&snap, &ctx);
+    assert!(
+        html.contains("Use fresh-active"),
+        "expected fresh-active to beat stale-ghost as Recommended Next"
+    );
+    assert!(!html.contains("Use stale-ghost"));
 }

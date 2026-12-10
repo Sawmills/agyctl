@@ -437,6 +437,84 @@ impl ProfileStore {
         Ok(profile)
     }
 
+    /// Persist a known `plan_tier` onto a saved profile (e.g. inherited from `agyctl-central`).
+    pub fn set_plan_tier(
+        &self,
+        alias: &str,
+        plan_tier: PlanTier,
+    ) -> Result<SavedProfile, StoreError> {
+        let _guard = self.lock()?;
+        let mut profile = self.get(alias)?;
+        if profile.plan_tier == plan_tier {
+            return Ok(profile);
+        }
+        profile.plan_tier = plan_tier;
+        profile.updated_at = Utc::now();
+        atomic_write_private(
+            &self.profile_path(alias),
+            &serde_json::to_vec_pretty(&profile)?,
+        )?;
+        Ok(profile)
+    }
+}
+
+/// Infer a short, human-friendly default alias from an email address for `agyctl save`:
+/// 1. Reuse the existing local alias if this Google account is already saved locally.
+/// 2. Prefer the email local-part (`amirjak@gmail.com` -> `amirjak`).
+/// 3. Disambiguate collisions with `<local>-<domain_label>` (`amir@sawmills.ai` -> `amir-sawmills`).
+/// 4. Fall back to the full email address if needed.
+pub fn infer_alias_from_email(
+    email: &str,
+    identity: &AccountIdentity,
+    existing: &[SavedProfile],
+) -> Option<String> {
+    if let Some(matched) = existing
+        .iter()
+        .find(|p| p.identity.compare(identity) == IdentityComparison::ConfirmedMatch)
+    {
+        return Some(matched.alias.clone());
+    }
+
+    let trimmed = email.trim().to_ascii_lowercase();
+    let (raw_local, raw_domain) = match trimmed.split_once('@') {
+        Some((l, d)) => (l, Some(d)),
+        None => (trimmed.as_str(), None),
+    };
+
+    let sanitize = |s: &str| -> String {
+        let cleaned: String = s
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '@'))
+            .collect();
+        cleaned
+            .trim_start_matches(['.', '-'])
+            .chars()
+            .take(64)
+            .collect()
+    };
+
+    let taken = |cand: &str| existing.iter().any(|p| p.alias == cand);
+
+    let local = sanitize(raw_local);
+    if validate_alias(&local).is_ok() && !taken(&local) {
+        return Some(local);
+    }
+
+    if let Some(domain) = raw_domain {
+        let domain_label = sanitize(domain.split('.').next().unwrap_or(domain));
+        if !local.is_empty() && !domain_label.is_empty() {
+            let scoped = sanitize(&format!("{local}-{domain_label}"));
+            if validate_alias(&scoped).is_ok() && !taken(&scoped) {
+                return Some(scoped);
+            }
+        }
+    }
+
+    let full = sanitize(&trimmed);
+    validate_alias(&full).ok().map(|()| full)
+}
+
+impl ProfileStore {
     pub fn rename(&self, old_alias: &str, new_alias: &str) -> Result<SavedProfile, StoreError> {
         validate_alias(old_alias)?;
         validate_alias(new_alias)?;

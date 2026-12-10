@@ -86,9 +86,14 @@ pub(super) fn render_root_fragment(
         );
     }
 
-    let best_both = recommend_account(snap.accounts, snap.leases, QuotaDemand::Both);
-    let best_gemini = recommend_account(snap.accounts, snap.leases, QuotaDemand::GeminiOnly);
-    let best_3p = recommend_account(snap.accounts, snap.leases, QuotaDemand::ThirdPartyPrimary);
+    let best_both = recommend_account(snap.accounts, snap.leases, QuotaDemand::Both, now);
+    let best_gemini = recommend_account(snap.accounts, snap.leases, QuotaDemand::GeminiOnly, now);
+    let best_3p = recommend_account(
+        snap.accounts,
+        snap.leases,
+        QuotaDemand::ThirdPartyPrimary,
+        now,
+    );
 
     let hero_html = render_recommendation_hero(snap, best_both, best_gemini, best_3p, now);
     let connect_drawer_html = render_connect_drawer(snap.public_url);
@@ -1079,6 +1084,7 @@ fn recommend_account<'a>(
     accounts: &'a [ServerAccountRecord],
     leases: &[SoftLeaseRecord],
     demand: QuotaDemand,
+    now: DateTime<Utc>,
 ) -> Option<&'a ServerAccountRecord> {
     let eligible: Vec<&ServerAccountRecord> = accounts
         .iter()
@@ -1093,9 +1099,16 @@ fn recommend_account<'a>(
         .collect();
 
     eligible.into_iter().max_by(|a, b| {
-        let sa = demand_score(a, leases, demand);
-        let sb = demand_score(b, leases, demand);
-        sa.total_cmp(&sb).then_with(|| b.alias.cmp(&a.alias))
+        let fresh_a = !is_stale(a, now);
+        let fresh_b = !is_stale(b, now);
+        fresh_a
+            .cmp(&fresh_b)
+            .then_with(|| {
+                let sa = demand_score(a, leases, demand);
+                let sb = demand_score(b, leases, demand);
+                sa.total_cmp(&sb)
+            })
+            .then_with(|| b.alias.cmp(&a.alias))
     })
 }
 

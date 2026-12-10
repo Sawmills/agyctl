@@ -14,7 +14,7 @@ use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::auth::identity::{AccountIdentity, verify_replacement};
+use crate::auth::identity::{AccountIdentity, IdentityComparison, verify_replacement};
 use crate::central::dashboard::{
     DashboardContext, DashboardSnapshot, SCRIPT_JS, STYLE_CSS, render_dashboard_html,
     render_dashboard_partial,
@@ -1035,19 +1035,38 @@ async fn sync_account(
     }
     let has_incoming_blob = req.e2ee_blob.is_some();
 
-    let existing = st
+    let existing_by_alias = st
         .store
         .get_account_by_alias(&machine.owner_user, &req.alias)
         .await?;
+    let (existing, matched_by_identity) = if let Some(prev) = existing_by_alias {
+        (Some(prev), false)
+    } else {
+        // Enforce one-account-one-row per user even when another machine syncs the same Google
+        // account under a different local alias (e.g. `amirjak@gmail.com` vs `amirjak`).
+        let user_accounts = st.store.list_accounts_for_user(&machine.owner_user).await?;
+        let by_identity = user_accounts
+            .into_iter()
+            .find(|a| a.identity.compare(&req.identity) == IdentityComparison::ConfirmedMatch);
+        let matched = by_identity.is_some();
+        (by_identity, matched)
+    };
+    let requested_alias = req.alias.clone();
     let now = Utc::now();
     let e2ee_updated_at = has_incoming_blob.then_some(now);
     let record = if let Some(prev) = existing {
-        verify_replacement(&req.alias, &prev.identity, &req.identity, req.allow_adopt)
-            .map_err(|e| CentralError::Conflict(e.to_string()))?;
+        let canonical_alias = prev.alias.clone();
+        verify_replacement(
+            &canonical_alias,
+            &prev.identity,
+            &req.identity,
+            req.allow_adopt,
+        )
+        .map_err(|e| CentralError::Conflict(e.to_string()))?;
         ServerAccountRecord {
             id: prev.id,
             owner_user: machine.owner_user.clone(),
-            alias: req.alias,
+            alias: canonical_alias,
             label: req.label.or(prev.label),
             identity: prev.identity.merge_proven(&req.identity),
             plan_tier: if req.plan_tier == PlanTier::Unknown {
@@ -1082,7 +1101,7 @@ async fn sync_account(
     };
 
     let saved = st.store.upsert_account(record).await?;
-    let audit_detail = if has_incoming_blob {
+    let mut audit_detail = if has_incoming_blob {
         format!(
             "metadata + opaque E2EE profile synced from {}",
             machine.name
@@ -1090,6 +1109,9 @@ async fn sync_account(
     } else {
         format!("quota metadata synced from {}", machine.name)
     };
+    if matched_by_identity && saved.alias != requested_alias {
+        audit_detail.push_str(&format!(" (deduplicated from alias `{requested_alias}`)"));
+    }
     let _ = st
         .store
         .record_audit(AuditEvent {
