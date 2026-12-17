@@ -655,8 +655,8 @@ fn cli_supports_agy_unified_token_save_use_and_slot_switching() {
     assert!(legacy_file.exists());
     assert!(!unified_file.exists());
 
-    // 4. Switching back to the unified profile writes the unified file and clears the legacy slot.
+    // 4. Switching back to the unified profile mirrors both unified (1.5.32+) and legacy (<=1.5.31) slots.
     assert!(run(&["use", "amir"]).status.success());
     assert!(unified_file.exists());
-    assert!(!legacy_file.exists());
+    assert!(legacy_file.exists());
 }

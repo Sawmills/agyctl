@@ -133,19 +133,18 @@ impl SystemKeyring {
         let encoded = serde_json::to_vec_pretty(&normalized)
             .map_err(|e| KeyringError::MalformedEnvelope(e.to_string()))?;
         let unified_path = self.unified_file_fallback_path();
-        let (target_path, stale_path) = if envelope.is_unified() {
-            (&unified_path, &self.file_fallback_path)
+        atomic_write_private(&self.file_fallback_path, &encoded)?;
+        if envelope.is_unified() {
+            if unified_path != self.file_fallback_path {
+                atomic_write_private(&unified_path, &encoded)?;
+            }
         } else {
-            (&self.file_fallback_path, &unified_path)
-        };
-        atomic_write_private(target_path, &encoded)?;
-        if stale_path != target_path {
-            let _ = std::fs::remove_file(stale_path);
-        }
-        if !envelope.is_unified()
-            && let Some(parent) = self.file_fallback_path.parent()
-        {
-            let _ = std::fs::remove_file(parent.join(AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE));
+            if unified_path != self.file_fallback_path {
+                let _ = std::fs::remove_file(&unified_path);
+            }
+            if let Some(parent) = self.file_fallback_path.parent() {
+                let _ = std::fs::remove_file(parent.join(AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE));
+            }
         }
         Ok(())
     }
@@ -233,13 +232,13 @@ impl SystemKeyring {
 
     #[cfg(target_os = "macos")]
     fn write_os_keyring(&self, envelope: &AntigravityKeyringEnvelope) -> Result<(), KeyringError> {
-        let (target, stale) = if envelope.is_unified() {
-            (AGY_KEYRING_ACCOUNT_UNIFIED, AGY_KEYRING_ACCOUNT)
+        if envelope.is_unified() {
+            self.write_os_keyring_account(AGY_KEYRING_ACCOUNT_UNIFIED, envelope)?;
+            let _ = self.write_os_keyring_account(AGY_KEYRING_ACCOUNT, envelope);
         } else {
-            (AGY_KEYRING_ACCOUNT, AGY_KEYRING_ACCOUNT_UNIFIED)
-        };
-        self.write_os_keyring_account(target, envelope)?;
-        let _ = self.delete_os_keyring_account(stale);
+            self.write_os_keyring_account(AGY_KEYRING_ACCOUNT, envelope)?;
+            let _ = self.delete_os_keyring_account(AGY_KEYRING_ACCOUNT_UNIFIED);
+        }
         Ok(())
     }
 
@@ -354,13 +353,13 @@ impl SystemKeyring {
 
     #[cfg(target_os = "linux")]
     fn write_os_keyring(&self, envelope: &AntigravityKeyringEnvelope) -> Result<(), KeyringError> {
-        let (target, stale) = if envelope.is_unified() {
-            (AGY_KEYRING_ACCOUNT_UNIFIED, AGY_KEYRING_ACCOUNT)
+        if envelope.is_unified() {
+            self.write_os_keyring_account(AGY_KEYRING_ACCOUNT_UNIFIED, envelope)?;
+            let _ = self.write_os_keyring_account(AGY_KEYRING_ACCOUNT, envelope);
         } else {
-            (AGY_KEYRING_ACCOUNT, AGY_KEYRING_ACCOUNT_UNIFIED)
-        };
-        self.write_os_keyring_account(target, envelope)?;
-        let _ = self.delete_os_keyring_account(stale);
+            self.write_os_keyring_account(AGY_KEYRING_ACCOUNT, envelope)?;
+            let _ = self.delete_os_keyring_account(AGY_KEYRING_ACCOUNT_UNIFIED);
+        }
         Ok(())
     }
 

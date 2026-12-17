@@ -126,15 +126,17 @@ pub fn provision_exec_home(
     let bytes = serde_json::to_vec_pretty(&normalized).context("serialize token envelope")?;
 
     let unified_path = home.unified_token_file();
-    let (target_path, stale_path) = if envelope.is_unified() {
-        (&unified_path, &home.token_file)
+    // Always seed `antigravity-oauth-token` so pre-1.5.32 `agy` binaries (e.g., 1.5.31 on Linux
+    // devboxes) can read unified profiles pulled via E2EE. When the envelope is unified, also seed
+    // `antigravity-oauth-token-unified` for `agy` 1.5.32+; otherwise clear any stale unified file
+    // so `agy` 1.5.32+ does not stay shadowed by a previous unified session.
+    atomic_write_private(&home.token_file, &bytes)
+        .with_context(|| format!("seed {}", home.token_file.display()))?;
+    if envelope.is_unified() {
+        atomic_write_private(&unified_path, &bytes)
+            .with_context(|| format!("seed {}", unified_path.display()))?;
     } else {
-        (&home.token_file, &unified_path)
-    };
-    atomic_write_private(target_path, &bytes)
-        .with_context(|| format!("seed {}", target_path.display()))?;
-    remove_if_present(stale_path);
-    if !envelope.is_unified() {
+        remove_if_present(&unified_path);
         remove_if_present(
             &home
                 .gemini_dir

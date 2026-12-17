@@ -214,8 +214,9 @@ fn isolated_home_supports_unified_token_storage_and_skips_host_unified_markers()
         .unwrap();
 
     let exec_home = provision_exec_home(&paths, "work", &env_unified).expect("provision_exec_home");
+    // Unified profiles seed both unified (agy 1.5.32+) and legacy (agy <= 1.5.31) token files.
     assert!(exec_home.unified_token_file().exists());
-    assert!(!exec_home.token_file.exists());
+    assert!(exec_home.token_file.exists());
     assert!(
         exec_home
             .gemini_dir
