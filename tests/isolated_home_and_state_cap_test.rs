@@ -8,7 +8,9 @@ use agyctl::auth::identity::AccountIdentity;
 use agyctl::auth::{AntigravityKeyringEnvelope, OAuthToken};
 use agyctl::config::AppPaths;
 use agyctl::isolated_home::{
-    AGY_OAUTH_TOKEN_FILE, capture_rotated_token, provision_exec_home, provision_login_home,
+    AGY_GEMINI_UNIFIED_SESSION_FILE, AGY_OAUTH_TOKEN_FILE, AGY_OAUTH_TOKEN_FILE_UNIFIED,
+    AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE, capture_rotated_token, provision_exec_home,
+    provision_login_home,
 };
 use agyctl::state_cap::{StateCapConfig, run_state_cap};
 use agyctl::store::{PlanTier, ProfileStore, SaveOptions};
@@ -25,6 +27,7 @@ fn make_envelope(email: &str, access: &str, exp_mins: i64) -> AntigravityKeyring
         auth_method: "consumer".to_string(),
         id_token_email: email.to_string(),
         writer_id: "test".to_string(),
+        unified: None,
     }
 }
 
@@ -155,7 +158,110 @@ fn isolated_exec_home_seeds_token_symlinks_config_and_captures_rotation() {
     // Login home has empty token slot so unmodified `agy` starts a fresh sign-in.
     let login_home = provision_login_home(&paths, "new-acct").expect("provision_login_home");
     assert!(!login_home.token_file.exists());
+    assert!(!login_home.unified_token_file().exists());
     assert!(login_home.home_dir.join(".gitconfig").exists());
+}
+
+#[test]
+fn isolated_home_supports_unified_token_storage_and_skips_host_unified_markers() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let agyctl_home = home.join(".agyctl");
+    let gemini_home = home.join(".gemini");
+    fs::create_dir_all(gemini_home.join("antigravity-cli")).unwrap();
+
+    // Host unified token & session markers must never be symlinked into isolated homes.
+    fs::write(gemini_home.join(AGY_GEMINI_UNIFIED_SESSION_FILE), "").unwrap();
+    fs::write(
+        gemini_home
+            .join("antigravity-cli")
+            .join(AGY_OAUTH_TOKEN_FILE_UNIFIED),
+        r#"{"id_token_email":"host@example.com","unified":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        gemini_home
+            .join("antigravity-cli")
+            .join(AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE),
+        "",
+    )
+    .unwrap();
+
+    let paths = AppPaths::from_roots(home, agyctl_home, gemini_home);
+    let store = ProfileStore::new(paths.clone());
+
+    let mut env_unified = make_envelope("work@sawmills.ai", "ya29.unified-v1", 45);
+    env_unified.unified = Some(true);
+    store
+        .save_profile(
+            "work",
+            None,
+            AccountIdentity::new(
+                None,
+                Some("work@sawmills.ai".into()),
+                Some("sawmills.ai".into()),
+                AuthMethod::Personal,
+                None,
+                None,
+            ),
+            PlanTier::Unknown,
+            env_unified.clone(),
+            SaveOptions {
+                allow_adopt: false,
+                redirect_existing: false,
+            },
+        )
+        .unwrap();
+
+    let exec_home = provision_exec_home(&paths, "work", &env_unified).expect("provision_exec_home");
+    assert!(exec_home.unified_token_file().exists());
+    assert!(!exec_home.token_file.exists());
+    assert!(
+        exec_home
+            .gemini_dir
+            .join(AGY_GEMINI_UNIFIED_SESSION_FILE)
+            .symlink_metadata()
+            .is_err()
+    );
+    assert!(
+        exec_home
+            .gemini_dir
+            .join("antigravity-cli")
+            .join(AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE)
+            .symlink_metadata()
+            .is_err()
+    );
+
+    let seeded = exec_home.read_token().unwrap().unwrap();
+    assert_eq!(seeded.id_token_email, "work@sawmills.ai");
+    assert_eq!(seeded.unified, Some(true));
+
+    // Rotating the unified token in place is captured monotonically back to the profile store.
+    let mut env_v2 = make_envelope("work@sawmills.ai", "ya29.unified-v2", 90);
+    env_v2.unified = Some(true);
+    fs::write(
+        exec_home.unified_token_file(),
+        serde_json::to_vec(&env_v2).unwrap(),
+    )
+    .unwrap();
+    capture_rotated_token(&paths, "work", &exec_home);
+    let updated = store.get("work").unwrap();
+    assert_eq!(updated.envelope.token.access_token, "ya29.unified-v2");
+    assert_eq!(updated.envelope.unified, Some(true));
+
+    // Provisioning a login home clears any pre-existing unified token/session files.
+    let login_home = provision_login_home(&paths, "fresh").expect("provision_login_home");
+    fs::write(
+        login_home.unified_token_file(),
+        serde_json::to_vec(&env_v2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        login_home.read_token().unwrap().unwrap().id_token_email,
+        "work@sawmills.ai"
+    );
+    let login_home_again = provision_login_home(&paths, "fresh").expect("re-provision_login_home");
+    assert!(!login_home_again.unified_token_file().exists());
 }
 
 #[test]

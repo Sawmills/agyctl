@@ -55,6 +55,7 @@ fn candidate(
             banked_resets: Vec::new(),
             cloudaicompanion_project: None,
             plan_tier: tier,
+            gemini_admin_managed: false,
             fetched_at: Some(Utc::now()),
             error: None,
         },
@@ -427,4 +428,84 @@ fn aicode_summary_response_parses_dual_pools_and_manual_claimable_resets() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("Usage below threshold"));
+}
+
+#[test]
+fn admin_managed_workspace_usage_selects_for_gemini_only_not_payg_3p() {
+    let usage_json = r#"{
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "description": "Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator. Contact your administrator for usage details.",
+                        "buckets": []
+                    },
+                    {
+                        "name": "Third-Party Models",
+                        "description": "Not included in base quota. Usage is billed pay-as-you-go. Contact your administrator for access.",
+                        "buckets": []
+                    }
+                ]
+            }
+        }
+    }"#;
+
+    let snap = parse_agy_usage_json(usage_json).expect("parse workspace usage");
+    assert!(snap.gemini_admin_managed);
+    assert_eq!(snap.plan_tier, PlanTier::EnterpriseStandard);
+    assert!(snap.gemini_5h.is_none());
+    assert!(snap.third_party_5h.is_none());
+
+    let exhausted_ultra = candidate(
+        "ultra-1",
+        PlanTier::Ultra,
+        AuthMethod::Personal,
+        0.0,
+        0.0,
+        None,
+        0,
+    );
+    let workspace = AccountCandidate {
+        alias: "amir".to_string(),
+        label: None,
+        email: Some("amir@sawmills.ai".to_string()),
+        source: ActiveSource::Local,
+        reported_by_machine: None,
+        auth_method: AuthMethod::Personal,
+        plan_tier: snap.plan_tier.clone(),
+        snapshot: snap,
+        active_leases: 0,
+    };
+
+    // Gemini demand falls back cleanly to admin-managed Workspace quota when Ultra is exhausted.
+    let gemini_pick = select_best_account(
+        &[exhausted_ultra.clone(), workspace.clone()],
+        &SelectionPolicy {
+            demand: QuotaDemand::GeminiOnly,
+            allow_billing: false,
+            allow_overage: false,
+            allow_resets: false,
+            exclude_aliases: vec![],
+        },
+    )
+    .expect("select workspace for gemini");
+    assert_eq!(gemini_pick.alias, "amir");
+    assert!(!gemini_pick.used_billing);
+
+    // 3P demand must NOT silently bill pay-as-you-go on the Workspace account.
+    let p3_err = select_best_account(
+        &[exhausted_ultra, workspace],
+        &SelectionPolicy {
+            demand: QuotaDemand::ThirdPartyPrimary,
+            allow_billing: false,
+            allow_overage: false,
+            allow_resets: false,
+            exclude_aliases: vec![],
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(p3_err, QuotaError::NoEligibleAccount { .. }));
 }

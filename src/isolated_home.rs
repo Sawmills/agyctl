@@ -25,8 +25,17 @@ use crate::auth::AntigravityKeyringEnvelope;
 use crate::config::{AppPaths, atomic_write_private, ensure_private_dir, validate_alias};
 use crate::store::ProfileStore;
 
-/// Official filename read by unmodified `agy` CLI when using file-based token storage.
+/// Official filename read by unmodified `agy` CLI when using legacy file-based token storage.
 pub const AGY_OAUTH_TOKEN_FILE: &str = "antigravity-oauth-token";
+
+/// Official filename read/written by unmodified `agy` v1.5.32+ for unified file-based token storage.
+pub const AGY_OAUTH_TOKEN_FILE_UNIFIED: &str = "antigravity-oauth-token-unified";
+
+/// Session marker written beside `antigravity-oauth-token-unified` by `agy` v1.5.32+.
+pub const AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE: &str = "antigravity-oauth-token-unified-session";
+
+/// Unified session marker stored under `~/.gemini/` by `agy` v1.5.32+.
+pub const AGY_GEMINI_UNIFIED_SESSION_FILE: &str = "antigravity-unified-session";
 
 /// Official `agy` CLI environment variable (`codeassistclient.forceFileFromEnv`) that forces
 /// `compositeTokenStorage` to use `$HOME/.gemini/antigravity-cli/antigravity-oauth-token`
@@ -51,16 +60,54 @@ impl IsolatedHome {
             .env(AGY_FORCE_FILE_TOKEN_STORAGE_ENV, "1");
     }
 
-    /// Read the current `antigravity-oauth-token` file from this isolated home, if present.
+    /// Path to the `agy` v1.5.32+ unified token file inside this isolated home.
+    pub fn unified_token_file(&self) -> PathBuf {
+        self.gemini_dir
+            .join("antigravity-cli")
+            .join(AGY_OAUTH_TOKEN_FILE_UNIFIED)
+    }
+
+    /// Read the freshest token file (`antigravity-oauth-token-unified`, `antigravity-oauth-token`,
+    /// or legacy `oauth_token.json`) from this isolated home, if present.
     pub fn read_token(&self) -> Result<Option<AntigravityKeyringEnvelope>> {
-        if !self.token_file.exists() {
-            return Ok(None);
+        let unified_path = self.unified_token_file();
+        let candidates = [
+            &unified_path,
+            &self.token_file,
+            &self
+                .gemini_dir
+                .join("antigravity-cli")
+                .join("oauth_token.json"),
+        ];
+        let mut best: Option<AntigravityKeyringEnvelope> = None;
+        let mut last_err = None;
+        for path in candidates {
+            if !path.exists() {
+                continue;
+            }
+            match fs::read_to_string(path)
+                .with_context(|| format!("read {}", path.display()))
+                .and_then(|raw| {
+                    AntigravityKeyringEnvelope::decode_keyring_raw(&raw)
+                        .with_context(|| format!("parse {}", path.display()))
+                }) {
+                Ok(env) => {
+                    best = Some(match best {
+                        // Earlier candidates (unified) win on equal/unknown expiry.
+                        Some(current) if !env.token.is_newer_than(&current.token) => current,
+                        _ => env,
+                    });
+                }
+                Err(err) => last_err = Some(err),
+            }
         }
-        let raw = fs::read_to_string(&self.token_file)
-            .with_context(|| format!("read {}", self.token_file.display()))?;
-        let env = AntigravityKeyringEnvelope::decode_keyring_raw(&raw)
-            .with_context(|| format!("parse {}", self.token_file.display()))?;
-        Ok(Some(env))
+        if best.is_some() {
+            Ok(best)
+        } else if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -77,8 +124,24 @@ pub fn provision_exec_home(
     let mut normalized = envelope.clone();
     normalized.auth_method = envelope.parsed_auth_method().as_envelope_str().to_string();
     let bytes = serde_json::to_vec_pretty(&normalized).context("serialize token envelope")?;
-    atomic_write_private(&home.token_file, &bytes)
-        .with_context(|| format!("seed {}", home.token_file.display()))?;
+
+    let unified_path = home.unified_token_file();
+    let (target_path, stale_path) = if envelope.is_unified() {
+        (&unified_path, &home.token_file)
+    } else {
+        (&home.token_file, &unified_path)
+    };
+    atomic_write_private(target_path, &bytes)
+        .with_context(|| format!("seed {}", target_path.display()))?;
+    remove_if_present(stale_path);
+    if !envelope.is_unified() {
+        remove_if_present(
+            &home
+                .gemini_dir
+                .join("antigravity-cli")
+                .join(AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE),
+        );
+    }
 
     Ok(home)
 }
@@ -88,10 +151,23 @@ pub fn provision_login_home(paths: &AppPaths, alias: &str) -> Result<IsolatedHom
     validate_alias(alias)?;
     let root = paths.login_homes_dir().join(alias);
     let home = setup_symlink_tree(paths, &root)?;
-    if home.token_file.exists() || home.token_file.symlink_metadata().is_ok() {
-        let _ = fs::remove_file(&home.token_file);
+    let cli_dir = home.gemini_dir.join("antigravity-cli");
+    for path in [
+        home.token_file.clone(),
+        home.unified_token_file(),
+        cli_dir.join(AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE),
+        cli_dir.join("oauth_token.json"),
+        home.gemini_dir.join(AGY_GEMINI_UNIFIED_SESSION_FILE),
+    ] {
+        remove_if_present(&path);
     }
     Ok(home)
+}
+
+fn remove_if_present(path: &Path) {
+    if path.exists() || path.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Capture any token refreshed/rotated by unmodified `agy` back into `~/.agyctl/profiles/<alias>.json`.
@@ -110,23 +186,42 @@ fn setup_symlink_tree(paths: &AppPaths, root: &Path) -> Result<IsolatedHome> {
     // 1. Symlink top-level `$HOME` entries except `.gemini` (and `.agyctl` to avoid self-recursion).
     symlink_dir_entries(&paths.home_dir, root, &[".gemini", ".agyctl"])?;
 
-    // 2. Symlink `~/.gemini` entries except `antigravity-cli` and standalone token files.
+    // 2. Symlink `~/.gemini` entries except `antigravity-cli` and standalone/unified token markers.
     let iso_gemini = root.join(".gemini");
     ensure_private_dir(&iso_gemini).with_context(|| format!("create {}", iso_gemini.display()))?;
+    remove_if_symlink(&iso_gemini.join(AGY_GEMINI_UNIFIED_SESSION_FILE));
     symlink_dir_entries(
         &paths.gemini_dir,
         &iso_gemini,
-        &["antigravity-cli", "jetski-standalone-oauth-token"],
+        &[
+            "antigravity-cli",
+            "jetski-standalone-oauth-token",
+            AGY_GEMINI_UNIFIED_SESSION_FILE,
+        ],
     )?;
 
     // 3. Symlink `~/.gemini/antigravity-cli` entries except token files and shared daemon dir.
     let iso_cli = iso_gemini.join("antigravity-cli");
     ensure_private_dir(&iso_cli).with_context(|| format!("create {}", iso_cli.display()))?;
+    for name in [
+        AGY_OAUTH_TOKEN_FILE,
+        AGY_OAUTH_TOKEN_FILE_UNIFIED,
+        AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE,
+        "oauth_token.json",
+    ] {
+        remove_if_symlink(&iso_cli.join(name));
+    }
     let real_cli = paths.agy_cli_dir();
     symlink_dir_entries(
         &real_cli,
         &iso_cli,
-        &[AGY_OAUTH_TOKEN_FILE, "oauth_token.json", "daemon"],
+        &[
+            AGY_OAUTH_TOKEN_FILE,
+            AGY_OAUTH_TOKEN_FILE_UNIFIED,
+            AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE,
+            "oauth_token.json",
+            "daemon",
+        ],
     )?;
 
     Ok(IsolatedHome {
@@ -134,6 +229,15 @@ fn setup_symlink_tree(paths: &AppPaths, root: &Path) -> Result<IsolatedHome> {
         gemini_dir: iso_gemini,
         token_file: iso_cli.join(AGY_OAUTH_TOKEN_FILE),
     })
+}
+
+fn remove_if_symlink(path: &Path) {
+    if path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 fn symlink_dir_entries(src_dir: &Path, dst_dir: &Path, skip_names: &[&str]) -> Result<()> {

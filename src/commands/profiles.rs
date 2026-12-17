@@ -170,7 +170,7 @@ pub async fn run_login(
         }
         Err(err) => {
             return Err(err).context(
-                "could not locate `antigravity-oauth-token` in isolated login home; complete sign-in inside `agy` and try again",
+                "could not locate `antigravity-oauth-token` or `antigravity-oauth-token-unified` in isolated login home; complete sign-in inside `agy` and try again",
             );
         }
     };

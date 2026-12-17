@@ -129,6 +129,7 @@ fn cli_local_profile_lifecycle_save_list_label_rename_use_whoami_doctor_remove()
             auth_method: "consumer".to_string(),
             id_token_email: email.to_string(),
             writer_id: "cli-test".to_string(),
+            unified: None,
         };
         std::fs::write(&token_file, serde_json::to_vec(&env).unwrap()).unwrap();
     };
@@ -354,6 +355,7 @@ echo "HOME=$HOME FORCE_FILE=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE SSH=$SSH_CONNECTIO
         auth_method: "consumer".to_string(),
         id_token_email: "e2e-ultra@gmail.com".to_string(),
         writer_id: "cli-test".to_string(),
+        unified: None,
     };
     std::fs::write(&token_file, serde_json::to_vec(&env).unwrap()).unwrap();
 
@@ -576,4 +578,85 @@ echo "HOME=$HOME FORCE_FILE=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE SSH=$SSH_CONNECTIO
     assert!(String::from_utf8_lossy(&mac2_exec.stdout).contains("PIN=ultra-local"));
 
     assert!(run_cli(&["disconnect"]).status.success());
+}
+
+#[test]
+fn cli_supports_agy_unified_token_save_use_and_slot_switching() {
+    use agyctl::auth::{AntigravityKeyringEnvelope, OAuthToken};
+    use agyctl::isolated_home::{AGY_OAUTH_TOKEN_FILE, AGY_OAUTH_TOKEN_FILE_UNIFIED};
+    use chrono::{Duration, Utc};
+
+    let tmp = TempDir::new().unwrap();
+    let agyctl_home = tmp.path().join(".agyctl");
+    let gemini_home = tmp.path().join(".gemini");
+    let cli_dir = gemini_home.join("antigravity-cli");
+    std::fs::create_dir_all(&cli_dir).unwrap();
+    let legacy_file = cli_dir.join(AGY_OAUTH_TOKEN_FILE);
+    let unified_file = cli_dir.join(AGY_OAUTH_TOKEN_FILE_UNIFIED);
+
+    let run = |args: &[&str]| {
+        let mut cmd = Command::cargo_bin("agyctl").expect("agyctl bin");
+        cmd.env("AGYCTL_HOME", &agyctl_home)
+            .env("AGYCTL_GEMINI_HOME", &gemini_home)
+            .env("AGYCTL_USE_FILE_KEYRING", "1")
+            .args(args);
+        cmd.output().expect("exec agyctl")
+    };
+
+    // 1. Seed a legacy profile and save it.
+    let legacy_env = AntigravityKeyringEnvelope {
+        token: OAuthToken {
+            access_token: "ya29.legacy".to_string(),
+            token_type: "Bearer".to_string(),
+            refresh_token: "1//legacy".to_string(),
+            expiry: Some(Utc::now() + Duration::hours(1)),
+            expires_in: Some(3600),
+        },
+        auth_method: "consumer".to_string(),
+        id_token_email: "legacy@gmail.com".to_string(),
+        writer_id: "cli-test".to_string(),
+        unified: None,
+    };
+    std::fs::write(&legacy_file, serde_json::to_vec(&legacy_env).unwrap()).unwrap();
+    assert!(run(&["save", "legacy"]).status.success());
+
+    // 2. Simulate `agy` v1.5.32+ signing into a unified account (`antigravity-oauth-token-unified`).
+    std::fs::remove_file(&legacy_file).unwrap();
+    let unified_env = AntigravityKeyringEnvelope {
+        token: OAuthToken {
+            access_token: "ya29.unified".to_string(),
+            token_type: "Bearer".to_string(),
+            refresh_token: "1//unified".to_string(),
+            expiry: Some(Utc::now() + Duration::hours(1)),
+            expires_in: Some(3600),
+        },
+        auth_method: "consumer".to_string(),
+        id_token_email: "amir@sawmills.ai".to_string(),
+        writer_id: String::new(),
+        unified: Some(true),
+    };
+    std::fs::write(&unified_file, serde_json::to_vec(&unified_env).unwrap()).unwrap();
+
+    let save_unified = run(&["save", "amir"]);
+    assert!(
+        save_unified.status.success(),
+        "save unified failed: {}",
+        String::from_utf8_lossy(&save_unified.stderr)
+    );
+
+    let whoami = run(&["whoami", "--json"]);
+    assert!(whoami.status.success());
+    let who_json: serde_json::Value = serde_json::from_slice(&whoami.stdout).unwrap();
+    assert_eq!(who_json["alias"], "amir");
+    assert_eq!(who_json["email"], "amir@sawmills.ai");
+
+    // 3. Switching to the legacy profile writes the legacy file and clears the unified slot.
+    assert!(run(&["use", "legacy"]).status.success());
+    assert!(legacy_file.exists());
+    assert!(!unified_file.exists());
+
+    // 4. Switching back to the unified profile writes the unified file and clears the legacy slot.
+    assert!(run(&["use", "amir"]).status.success());
+    assert!(unified_file.exists());
+    assert!(!legacy_file.exists());
 }

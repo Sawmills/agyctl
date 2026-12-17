@@ -18,8 +18,11 @@ pub const GO_KEYRING_BASE64_PREFIX: &str = "go-keyring-base64:";
 /// OS keyring service name used by Antigravity CLI, Antigravity 2.0 App, and IDE extensions.
 pub const AGY_KEYRING_SERVICE: &str = "gemini";
 
-/// OS keyring account name used by Antigravity CLI, Antigravity 2.0 App, and IDE extensions.
+/// OS keyring account name used by legacy Antigravity CLI, Antigravity 2.0 App, and IDE extensions.
 pub const AGY_KEYRING_ACCOUNT: &str = "antigravity";
+
+/// OS keyring account name used by `agy` v1.5.32+ unified auth sessions.
+pub const AGY_KEYRING_ACCOUNT_UNIFIED: &str = "antigravity-unified";
 
 /// Antigravity authentication / billing class for an account.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -150,8 +153,8 @@ impl OAuthToken {
     }
 }
 
-/// Exact JSON payload stored by `agy` v1.5+ inside OS Keyring (`gemini`/`antigravity`)
-/// and SSH file-based token storage.
+/// Exact JSON payload stored by `agy` v1.5+ inside OS Keyring (`gemini`/`antigravity` or
+/// `gemini`/`antigravity-unified`) and file-based token storage.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AntigravityKeyringEnvelope {
     pub token: OAuthToken,
@@ -161,6 +164,8 @@ pub struct AntigravityKeyringEnvelope {
     pub id_token_email: String,
     #[serde(default)]
     pub writer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified: Option<bool>,
 }
 
 impl fmt::Debug for AntigravityKeyringEnvelope {
@@ -170,6 +175,7 @@ impl fmt::Debug for AntigravityKeyringEnvelope {
             .field("auth_method", &self.auth_method)
             .field("id_token_email", &self.id_token_email)
             .field("writer_id", &self.writer_id)
+            .field("unified", &self.unified)
             .finish()
     }
 }
@@ -214,10 +220,16 @@ impl AntigravityKeyringEnvelope {
             auth_method: self.auth_method.clone(),
             id_token_email: self.id_token_email.clone(),
             writer_id: format!("agyctl-app-auth-{}", uuid::Uuid::new_v4()),
+            unified: self.unified,
         }
     }
 
     pub fn parsed_auth_method(&self) -> AuthMethod {
         AuthMethod::from_envelope_str(&self.auth_method)
+    }
+
+    /// True if this envelope was created by `agy` v1.5.32+ unified auth storage.
+    pub fn is_unified(&self) -> bool {
+        self.unified == Some(true)
     }
 }

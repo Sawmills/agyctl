@@ -197,6 +197,10 @@ pub struct QuotaSnapshot {
     pub cloudaicompanion_project: Option<String>,
     #[serde(default)]
     pub plan_tier: PlanTier,
+    /// True when Google Workspace / Enterprise reports an admin-managed Gemini quota with no
+    /// client-visible percentage buckets (`buckets: []`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gemini_admin_managed: bool,
     #[serde(default)]
     pub fetched_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -449,6 +453,40 @@ pub fn select_best_account(
                 best.active_leases
             ),
         });
+    }
+
+    // Tier 1.25: Admin-managed Workspace / Enterprise accounts with included Gemini quota whose
+    // numeric percentage buckets are hidden (`buckets: []`). Applies ONLY to `GeminiOnly` so
+    // pay-as-you-go 3P models are never billed silently.
+    if policy.demand == QuotaDemand::GeminiOnly {
+        let mut admin_gemini: Vec<&AccountCandidate> = eligible
+            .iter()
+            .copied()
+            .filter(|c| !c.auth_method.is_usage_based() && !c.plan_tier.is_usage_based())
+            .filter(|c| {
+                c.snapshot.gemini_admin_managed
+                    && !c.snapshot.is_group_exhausted(QuotaGroup::Gemini)
+            })
+            .collect();
+        if !admin_gemini.is_empty() {
+            admin_gemini.sort_by(|a, b| {
+                a.active_leases
+                    .cmp(&b.active_leases)
+                    .then_with(|| a.alias.cmp(&b.alias))
+            });
+            let best = admin_gemini[0];
+            return Ok(SelectionOutcome {
+                alias: best.alias.clone(),
+                source: best.source,
+                redeem_reset_id: None,
+                used_overage: false,
+                used_billing: false,
+                reason: format!(
+                    "admin-managed Gemini quota (leases: {})",
+                    best.active_leases
+                ),
+            });
+        }
     }
 
     // Tier 1.5: Exhausted included accounts with an eligible banked quota reset

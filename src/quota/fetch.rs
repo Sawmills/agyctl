@@ -39,6 +39,10 @@ pub fn parse_agy_usage_json(raw: &str) -> Result<QuotaSnapshot, QuotaError> {
     #[derive(Deserialize)]
     struct GroupObj {
         #[serde(default)]
+        name: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
         buckets: Vec<BucketObj>,
     }
     #[derive(Deserialize)]
@@ -70,6 +74,9 @@ pub fn parse_agy_usage_json(raw: &str) -> Result<QuotaSnapshot, QuotaError> {
 
     if let Some(data) = parsed.command.and_then(|c| c.data) {
         for group in data.groups {
+            if group.buckets.is_empty() {
+                detect_admin_managed_group(&mut snap, &group.name, &group.description);
+            }
             for b in group.buckets {
                 let bucket = QuotaBucket {
                     id: b.id.clone(),
@@ -122,6 +129,18 @@ pub fn apply_quota_summary_json(snap: &mut QuotaSnapshot, body: &serde_json::Val
             let Some(buckets) = group.get("buckets").and_then(|v| v.as_array()) else {
                 continue;
             };
+            if buckets.is_empty() {
+                let name = group
+                    .get("name")
+                    .or_else(|| group.get("displayName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let desc = group
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                detect_admin_managed_group(snap, name, desc);
+            }
             for item in buckets {
                 let id = item
                     .get("bucketId")
@@ -225,6 +244,22 @@ fn parse_banked_resets_array(items: &[serde_json::Value]) -> Vec<BankedReset> {
             })
         })
         .collect()
+}
+
+fn detect_admin_managed_group(snap: &mut QuotaSnapshot, name: &str, description: &str) {
+    let name_lower = name.to_ascii_lowercase();
+    let desc_lower = description.to_ascii_lowercase();
+    let is_gemini = name_lower.contains("gemini") || desc_lower.contains("gemini usage");
+    let draws_included_quota = desc_lower.contains("draws from your quota")
+        || (desc_lower.contains("your quota")
+            && !desc_lower.contains("not included in base quota"));
+    if is_gemini && draws_included_quota {
+        snap.gemini_admin_managed = true;
+        if snap.plan_tier == crate::store::PlanTier::Unknown && desc_lower.contains("administrator")
+        {
+            snap.plan_tier = crate::store::PlanTier::EnterpriseStandard;
+        }
+    }
 }
 
 fn assign_bucket(snap: &mut QuotaSnapshot, bucket: QuotaBucket) {

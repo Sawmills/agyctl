@@ -560,6 +560,7 @@ async fn central_server_e2ee_profile_sync_is_zero_knowledge_and_user_isolated() 
             auth_method: "consumer".to_string(),
             id_token_email: "alice-ultra@gmail.com".to_string(),
             writer_id: "test".to_string(),
+            unified: None,
         },
         saved_at: Utc::now(),
         updated_at: Utc::now(),

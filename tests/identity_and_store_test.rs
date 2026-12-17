@@ -33,6 +33,7 @@ fn make_envelope(
         auth_method: "consumer".to_string(),
         id_token_email: email.to_string(),
         writer_id: "test-writer".to_string(),
+        unified: None,
     }
 }
 

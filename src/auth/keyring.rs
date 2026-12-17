@@ -8,9 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-use crate::auth::{AGY_KEYRING_ACCOUNT, AGY_KEYRING_SERVICE, AntigravityKeyringEnvelope};
+use crate::auth::{
+    AGY_KEYRING_ACCOUNT, AGY_KEYRING_ACCOUNT_UNIFIED, AGY_KEYRING_SERVICE,
+    AntigravityKeyringEnvelope,
+};
 use crate::config::{atomic_write_private, lock_unpoisoned};
 use crate::error::KeyringError;
+use crate::isolated_home::{AGY_OAUTH_TOKEN_FILE_UNIFIED, AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE};
 
 /// Abstraction over the live Antigravity credential store (real OS keyring or in-memory test double).
 pub trait KeyringBackend: Send + Sync {
@@ -68,21 +72,56 @@ impl SystemKeyring {
         }
     }
 
+    fn unified_file_fallback_path(&self) -> PathBuf {
+        self.file_fallback_path
+            .parent()
+            .map(|p| p.join(AGY_OAUTH_TOKEN_FILE_UNIFIED))
+            .unwrap_or_else(|| self.file_fallback_path.clone())
+    }
+
     fn read_file_fallback(&self) -> Result<AntigravityKeyringEnvelope, KeyringError> {
-        let path = if self.file_fallback_path.exists() {
-            self.file_fallback_path.clone()
-        } else {
-            let legacy = self
-                .file_fallback_path
-                .parent()
-                .map(|p| p.join("oauth_token.json"));
-            match legacy {
-                Some(p) if p.exists() => p,
-                _ => return Err(KeyringError::NotFound),
+        let unified = self.unified_file_fallback_path();
+        let legacy = self
+            .file_fallback_path
+            .parent()
+            .map(|p| p.join("oauth_token.json"));
+        let mut candidates = vec![unified];
+        if candidates[0] != self.file_fallback_path {
+            candidates.push(self.file_fallback_path.clone());
+        }
+        if let Some(leg) = legacy
+            && !candidates.contains(&leg)
+        {
+            candidates.push(leg);
+        }
+
+        let mut best: Option<AntigravityKeyringEnvelope> = None;
+        let mut last_err = None;
+        for path in candidates {
+            if !path.exists() {
+                continue;
             }
-        };
-        let raw = std::fs::read_to_string(&path)?;
-        AntigravityKeyringEnvelope::decode_keyring_raw(&raw)
+            match std::fs::read_to_string(&path)
+                .map_err(KeyringError::from)
+                .and_then(|raw| AntigravityKeyringEnvelope::decode_keyring_raw(&raw))
+            {
+                Ok(env) => {
+                    best = Some(match best {
+                        // Prefer earlier candidate (unified) on equal or unknown expiry.
+                        Some(current) if !env.token.is_newer_than(&current.token) => current,
+                        _ => env,
+                    });
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if let Some(env) = best {
+            Ok(env)
+        } else if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Err(KeyringError::NotFound)
+        }
     }
 
     fn write_file_fallback(
@@ -93,27 +132,54 @@ impl SystemKeyring {
         normalized.auth_method = envelope.parsed_auth_method().as_envelope_str().to_string();
         let encoded = serde_json::to_vec_pretty(&normalized)
             .map_err(|e| KeyringError::MalformedEnvelope(e.to_string()))?;
-        atomic_write_private(&self.file_fallback_path, &encoded)?;
+        let unified_path = self.unified_file_fallback_path();
+        let (target_path, stale_path) = if envelope.is_unified() {
+            (&unified_path, &self.file_fallback_path)
+        } else {
+            (&self.file_fallback_path, &unified_path)
+        };
+        atomic_write_private(target_path, &encoded)?;
+        if stale_path != target_path {
+            let _ = std::fs::remove_file(stale_path);
+        }
+        if !envelope.is_unified()
+            && let Some(parent) = self.file_fallback_path.parent()
+        {
+            let _ = std::fs::remove_file(parent.join(AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE));
+        }
         Ok(())
     }
 
     fn delete_file_fallback(&self) -> Result<(), KeyringError> {
-        match std::fs::remove_file(&self.file_fallback_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(KeyringError::Io(e)),
+        let mut targets = vec![
+            self.file_fallback_path.clone(),
+            self.unified_file_fallback_path(),
+        ];
+        if let Some(parent) = self.file_fallback_path.parent() {
+            targets.push(parent.join(AGY_OAUTH_TOKEN_UNIFIED_SESSION_FILE));
         }
+        for path in targets {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(KeyringError::Io(e)),
+            }
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    fn read_os_keyring(&self) -> Result<AntigravityKeyringEnvelope, KeyringError> {
+    fn read_os_keyring_account(
+        &self,
+        account: &str,
+    ) -> Result<AntigravityKeyringEnvelope, KeyringError> {
         let out = Command::new("security")
             .args([
                 "find-generic-password",
                 "-s",
                 AGY_KEYRING_SERVICE,
                 "-a",
-                AGY_KEYRING_ACCOUNT,
+                account,
                 "-w",
             ])
             .output()?;
@@ -130,7 +196,20 @@ impl SystemKeyring {
     }
 
     #[cfg(target_os = "macos")]
-    fn write_os_keyring(&self, envelope: &AntigravityKeyringEnvelope) -> Result<(), KeyringError> {
+    fn read_os_keyring(&self) -> Result<AntigravityKeyringEnvelope, KeyringError> {
+        match self.read_os_keyring_account(AGY_KEYRING_ACCOUNT_UNIFIED) {
+            Ok(env) => Ok(env),
+            Err(KeyringError::NotFound) => self.read_os_keyring_account(AGY_KEYRING_ACCOUNT),
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_os_keyring_account(
+        &self,
+        account: &str,
+        envelope: &AntigravityKeyringEnvelope,
+    ) -> Result<(), KeyringError> {
         let encoded = envelope.encode_keyring_raw()?;
         // `-U` atomically updates an existing item or adds a new one.
         let out = Command::new("security")
@@ -140,7 +219,7 @@ impl SystemKeyring {
                 "-s",
                 AGY_KEYRING_SERVICE,
                 "-a",
-                AGY_KEYRING_ACCOUNT,
+                account,
                 "-w",
                 &encoded,
             ])
@@ -153,14 +232,26 @@ impl SystemKeyring {
     }
 
     #[cfg(target_os = "macos")]
-    fn delete_os_keyring(&self) -> Result<(), KeyringError> {
+    fn write_os_keyring(&self, envelope: &AntigravityKeyringEnvelope) -> Result<(), KeyringError> {
+        let (target, stale) = if envelope.is_unified() {
+            (AGY_KEYRING_ACCOUNT_UNIFIED, AGY_KEYRING_ACCOUNT)
+        } else {
+            (AGY_KEYRING_ACCOUNT, AGY_KEYRING_ACCOUNT_UNIFIED)
+        };
+        self.write_os_keyring_account(target, envelope)?;
+        let _ = self.delete_os_keyring_account(stale);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn delete_os_keyring_account(&self, account: &str) -> Result<(), KeyringError> {
         let out = Command::new("security")
             .args([
                 "delete-generic-password",
                 "-s",
                 AGY_KEYRING_SERVICE,
                 "-a",
-                AGY_KEYRING_ACCOUNT,
+                account,
             ])
             .output()?;
         if !out.status.success() {
@@ -173,15 +264,25 @@ impl SystemKeyring {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn delete_os_keyring(&self) -> Result<(), KeyringError> {
+        self.delete_os_keyring_account(AGY_KEYRING_ACCOUNT_UNIFIED)?;
+        self.delete_os_keyring_account(AGY_KEYRING_ACCOUNT)?;
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
-    fn read_os_keyring(&self) -> Result<AntigravityKeyringEnvelope, KeyringError> {
+    fn read_os_keyring_account(
+        &self,
+        account: &str,
+    ) -> Result<AntigravityKeyringEnvelope, KeyringError> {
         let out = Command::new("secret-tool")
             .args([
                 "lookup",
                 "service",
                 AGY_KEYRING_SERVICE,
                 "username",
-                AGY_KEYRING_ACCOUNT,
+                account,
             ])
             .output();
         match out {
@@ -208,7 +309,20 @@ impl SystemKeyring {
     }
 
     #[cfg(target_os = "linux")]
-    fn write_os_keyring(&self, envelope: &AntigravityKeyringEnvelope) -> Result<(), KeyringError> {
+    fn read_os_keyring(&self) -> Result<AntigravityKeyringEnvelope, KeyringError> {
+        match self.read_os_keyring_account(AGY_KEYRING_ACCOUNT_UNIFIED) {
+            Ok(env) => Ok(env),
+            Err(KeyringError::NotFound) => self.read_os_keyring_account(AGY_KEYRING_ACCOUNT),
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_os_keyring_account(
+        &self,
+        account: &str,
+        envelope: &AntigravityKeyringEnvelope,
+    ) -> Result<(), KeyringError> {
         use std::io::Write;
         use std::process::Stdio;
         let encoded = envelope.encode_keyring_raw()?;
@@ -219,7 +333,7 @@ impl SystemKeyring {
                 "service",
                 AGY_KEYRING_SERVICE,
                 "username",
-                AGY_KEYRING_ACCOUNT,
+                account,
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -239,15 +353,21 @@ impl SystemKeyring {
     }
 
     #[cfg(target_os = "linux")]
-    fn delete_os_keyring(&self) -> Result<(), KeyringError> {
+    fn write_os_keyring(&self, envelope: &AntigravityKeyringEnvelope) -> Result<(), KeyringError> {
+        let (target, stale) = if envelope.is_unified() {
+            (AGY_KEYRING_ACCOUNT_UNIFIED, AGY_KEYRING_ACCOUNT)
+        } else {
+            (AGY_KEYRING_ACCOUNT, AGY_KEYRING_ACCOUNT_UNIFIED)
+        };
+        self.write_os_keyring_account(target, envelope)?;
+        let _ = self.delete_os_keyring_account(stale);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn delete_os_keyring_account(&self, account: &str) -> Result<(), KeyringError> {
         let out = Command::new("secret-tool")
-            .args([
-                "clear",
-                "service",
-                AGY_KEYRING_SERVICE,
-                "username",
-                AGY_KEYRING_ACCOUNT,
-            ])
+            .args(["clear", "service", AGY_KEYRING_SERVICE, "username", account])
             .output();
         match out {
             Ok(o) if o.status.success() => Ok(()),
@@ -256,6 +376,13 @@ impl SystemKeyring {
             )),
             Err(e) => Err(KeyringError::Unavailable(e.to_string())),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn delete_os_keyring(&self) -> Result<(), KeyringError> {
+        self.delete_os_keyring_account(AGY_KEYRING_ACCOUNT_UNIFIED)?;
+        self.delete_os_keyring_account(AGY_KEYRING_ACCOUNT)?;
+        Ok(())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -310,8 +437,8 @@ impl KeyringBackend for SystemKeyring {
         }
         match self.write_os_keyring(envelope) {
             Ok(()) => {
-                // Keep SSH file fallback in sync if it already exists.
-                if self.file_fallback_path.exists() {
+                // Keep file fallback in sync if either legacy or unified file already exists.
+                if self.file_fallback_path.exists() || self.unified_file_fallback_path().exists() {
                     let _ = self.write_file_fallback(envelope);
                 }
                 Ok(())
