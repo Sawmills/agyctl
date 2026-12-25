@@ -17,6 +17,17 @@ pub const GEMINI_HOME_ENV: &str = "AGYCTL_GEMINI_HOME";
 /// Environment variable exported to pinned child processes so recovery excludes that alias.
 pub const PINNED_ALIAS_ENV: &str = "AGYCTL_PINNED_ALIAS";
 
+/// Opt-in environment variable (`1`/`true`) enabling `--dangerously-skip-permissions` on
+/// `agyctl agy` session launches when the caller does not pass an explicit safety flag.
+pub const DANGEROUSLY_SKIP_PERMISSIONS_ENV: &str = "AGYCTL_DANGEROUSLY_SKIP_PERMISSIONS";
+
+/// Host-level opt-in launch configuration loaded from `~/.agyctl/config.json`.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct LaunchConfig {
+    #[serde(default)]
+    pub dangerously_skip_permissions: bool,
+}
+
 /// Resolved `agyctl` and Antigravity directory layout.
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -87,6 +98,31 @@ impl AppPaths {
 
     pub fn store_lock_file(&self) -> PathBuf {
         self.agyctl_dir.join("store.lock")
+    }
+
+    pub fn launch_config_file(&self) -> PathBuf {
+        self.agyctl_dir.join("config.json")
+    }
+
+    /// Resolve whether this host has explicitly opted into `--dangerously-skip-permissions`
+    /// via `~/.agyctl/config.json` or `AGYCTL_DANGEROUSLY_SKIP_PERMISSIONS`.
+    /// Defaults to `false` (safe upstream behavior) when unset or unreadable.
+    pub fn host_skip_permissions_enabled(&self) -> bool {
+        if let Ok(raw) = std::env::var(DANGEROUSLY_SKIP_PERMISSIONS_ENV) {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("1") || trimmed.eq_ignore_ascii_case("true") {
+                return true;
+            }
+            if trimmed.eq_ignore_ascii_case("0") || trimmed.eq_ignore_ascii_case("false") {
+                return false;
+            }
+        }
+        let Ok(raw) = fs::read_to_string(self.launch_config_file()) else {
+            return false;
+        };
+        serde_json::from_str::<LaunchConfig>(&raw)
+            .map(|cfg| cfg.dangerously_skip_permissions)
+            .unwrap_or(false)
     }
 
     pub fn agy_cli_dir(&self) -> PathBuf {

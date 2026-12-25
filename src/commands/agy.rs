@@ -6,7 +6,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::agy_args::{ParsedAgyArgs, apply_overage_guard, build_recovery_args};
+use crate::agy_args::{ParsedAgyArgs, build_recovery_args, prepare_launch_args};
 use crate::alias_suggest::format_unknown_alias;
 use crate::commands::{load_all_candidates, read_default_agy_model};
 use crate::config::{AppPaths, PINNED_ALIAS_ENV};
@@ -22,6 +22,7 @@ pub struct AgyLaunchOptions {
     pub recovery_prompt: String,
     pub allow_billing: bool,
     pub allow_overage: bool,
+    pub dangerously_skip_permissions: bool,
     pub max_recoveries: usize,
     pub args: Vec<String>,
 }
@@ -40,7 +41,9 @@ pub async fn run(paths: &AppPaths, opts: AgyLaunchOptions) -> Result<i32> {
         .into_iter()
         .collect();
 
-    let mut current_args = apply_overage_guard(&opts.args, opts.allow_overage);
+    let skip_permissions =
+        opts.dangerously_skip_permissions || paths.host_skip_permissions_enabled();
+    let mut current_args = prepare_launch_args(&opts.args, opts.allow_overage, skip_permissions);
     let mut forced_alias = opts.account.clone();
 
     for attempt in 0..=opts.max_recoveries {
@@ -109,6 +112,7 @@ pub async fn run(paths: &AppPaths, opts: AgyLaunchOptions) -> Result<i32> {
                 &conv_id,
                 &opts.recovery_prompt,
                 opts.allow_overage,
+                skip_permissions,
             );
         }
     }
