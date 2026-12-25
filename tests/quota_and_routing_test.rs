@@ -1,7 +1,10 @@
 use chrono::{Duration, Utc};
 use tempfile::TempDir;
 
-use agyctl::agy_args::{ParsedAgyArgs, apply_overage_guard, build_recovery_args};
+use agyctl::agy_args::{
+    ParsedAgyArgs, apply_no_sandbox_guard, apply_overage_guard, build_recovery_args,
+    prepare_launch_args,
+};
 use agyctl::auth::AuthMethod;
 use agyctl::config::AppPaths;
 use agyctl::error::QuotaError;
@@ -215,9 +218,59 @@ fn agy_args_overage_guard_and_model_demand_inference() {
     assert!(joined.contains(r#""useG1Credits":false"#));
     assert!(joined.contains(r#""verbosity":"low""#));
 
-    let recovered = build_recovery_args(&args, "conv-123", "resume now", false);
+    let recovered = build_recovery_args(&args, "conv-123", "resume now", false, false);
     assert!(recovered.contains(&"--conversation".to_string()));
     assert!(recovered.contains(&"conv-123".to_string()));
+    assert!(recovered.contains(&"--dangerously-skip-permissions".to_string()));
+}
+
+#[test]
+fn agy_args_no_sandbox_guard_injects_skip_and_strips_sandbox() {
+    let args: Vec<String> = vec![
+        "--sandbox",
+        "--sandbox=true",
+        "--dangerously-skip-permissions=false",
+        "--model",
+        "gemini-4-neon-high",
+        "--",
+        "--sandbox",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let guarded = apply_no_sandbox_guard(&args, false);
+    assert_eq!(
+        guarded,
+        vec![
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-4-neon-high",
+            "--",
+            "--sandbox",
+        ]
+    );
+
+    // Calling again does not duplicate `--dangerously-skip-permissions`.
+    assert_eq!(apply_no_sandbox_guard(&guarded, false), guarded);
+
+    // Explicit opt-in preserves original args unchanged.
+    assert_eq!(apply_no_sandbox_guard(&args, true), args);
+
+    // Non-session subcommands stay untouched.
+    for sub in ["usage", "models", "mcp", "server", "--version", "help"] {
+        let sub_args = vec![sub.to_string(), "--json".to_string()];
+        assert_eq!(prepare_launch_args(&sub_args, false, false), sub_args);
+    }
+
+    // Combined launch guard enforces both no-sandbox and useG1Credits=false.
+    let prepared = prepare_launch_args(
+        &["--model".to_string(), "gemini-4-neon-high".to_string()],
+        false,
+        false,
+    );
+    assert_eq!(prepared[0], "--dangerously-skip-permissions");
+    assert!(prepared.join(" ").contains(r#""useG1Credits":false"#));
 }
 
 #[test]

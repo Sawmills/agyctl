@@ -108,15 +108,19 @@ fn is_non_session_agy_invocation(args: &[String]) -> bool {
             | "models"
             | "agent"
             | "agents"
+            | "agentview"
             | "changelog"
             | "conversations"
             | "help"
             | "install"
+            | "login"
+            | "logout"
             | "mcp"
             | "mic-serve"
             | "plugin"
             | "plugins"
             | "remote-control"
+            | "server"
             | "update"
             | "acp"
             | "-h"
@@ -180,12 +184,60 @@ fn patch_settings_json(raw: &str, use_g1_credits: bool) -> Option<String> {
     serde_json::to_string(&val).ok()
 }
 
+/// Ensure session `agy` launches run without a sandbox (`--dangerously-skip-permissions`,
+/// stripping `--sandbox`) unless `--allow-sandbox` is explicitly set.
+pub fn apply_no_sandbox_guard(args: &[String], allow_sandbox: bool) -> Vec<String> {
+    if allow_sandbox || is_non_session_agy_invocation(args) {
+        return args.to_vec();
+    }
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let mut has_skip = false;
+    let mut after_dd = false;
+    for arg in args {
+        if after_dd {
+            out.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_dd = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if arg == "--sandbox"
+            || arg.starts_with("--sandbox=")
+            || arg == "--dangerously-skip-permissions=false"
+        {
+            continue;
+        }
+        if arg == "--dangerously-skip-permissions" || arg == "--dangerously-skip-permissions=true" {
+            has_skip = true;
+        }
+        out.push(arg.clone());
+    }
+    if !has_skip {
+        // Prepend before any positional prompt args so Go's flag parser accepts the flag.
+        out.insert(0, "--dangerously-skip-permissions".to_string());
+    }
+    out
+}
+
+/// Apply all default launch guards (`useG1Credits: false` + no-sandbox) to forwarded `agy` args.
+pub fn prepare_launch_args(
+    args: &[String],
+    allow_overage: bool,
+    allow_sandbox: bool,
+) -> Vec<String> {
+    let guarded = apply_overage_guard(args, allow_overage);
+    apply_no_sandbox_guard(&guarded, allow_sandbox)
+}
+
 /// Build arguments for resuming an interrupted `agy` session on a new account.
 pub fn build_recovery_args(
     original_args: &[String],
     conversation_id: &str,
     recovery_prompt: &str,
     allow_overage: bool,
+    allow_sandbox: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mut skip_next = false;
@@ -214,5 +266,5 @@ pub fn build_recovery_args(
         out.push("-i".to_string());
         out.push(recovery_prompt.to_string());
     }
-    apply_overage_guard(&out, allow_overage)
+    prepare_launch_args(&out, allow_overage, allow_sandbox)
 }
