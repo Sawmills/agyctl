@@ -428,16 +428,10 @@ echo "HOME=$HOME FORCE_FILE=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE SSH=$SSH_CONNECTIO
             .exists()
     );
 
-    // 7. `agyctl agy` passes isolated HOME + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 + overage & no-sandbox guards for prompts, skips both for subcommands.
-    let agy_prompt = run_cli(&[
-        "agy",
-        "--account",
-        "ultra-local",
-        "--",
-        "--sandbox",
-        "-p",
-        "hello",
-    ]);
+    // 7. `agyctl agy` passes isolated HOME + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 + overage guard for prompts,
+    // preserves upstream approval/sandbox behavior by default, and honors host config opt-in (`~/.agyctl/config.json`)
+    // while preserving explicit caller `--sandbox` flags.
+    let agy_prompt = run_cli(&["agy", "--account", "ultra-local", "--", "-p", "hello"]);
     assert!(
         agy_prompt.status.success(),
         "agy prompt failed: {}",
@@ -447,27 +441,39 @@ echo "HOME=$HOME FORCE_FILE=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE SSH=$SSH_CONNECTIO
     assert!(agy_prompt_out.contains("exec-homes/ultra-local"));
     assert!(agy_prompt_out.contains("FORCE_FILE=1"));
     assert!(agy_prompt_out.contains("PROXY= PIN=ultra-local"));
-    assert!(agy_prompt_out.contains(
+    assert!(agy_prompt_out.contains("ARGS=--settings {\"useG1Credits\":false} -p hello"));
+    assert!(!agy_prompt_out.contains("--dangerously-skip-permissions"));
+
+    // Opt-in host config enables `--dangerously-skip-permissions` automatically for sessions,
+    // while still respecting explicit caller `--sandbox` and leaving subcommands untouched.
+    std::fs::write(
+        agyctl_home.join("config.json"),
+        r#"{"dangerously_skip_permissions":true}"#,
+    )
+    .unwrap();
+    let agy_optin = run_cli(&["agy", "--account", "ultra-local", "--", "-p", "hello"]);
+    assert!(agy_optin.status.success());
+    let agy_optin_out = String::from_utf8_lossy(&agy_optin.stdout);
+    assert!(agy_optin_out.contains(
         "ARGS=--dangerously-skip-permissions --settings {\"useG1Credits\":false} -p hello"
     ));
-    assert!(!agy_prompt_out.contains("--sandbox"));
 
-    let agy_sandboxed = run_cli(&[
+    let agy_explicit_sandbox = run_cli(&[
         "agy",
         "--account",
         "ultra-local",
-        "--allow-sandbox",
         "--",
         "--sandbox",
         "-p",
         "hello",
     ]);
-    assert!(agy_sandboxed.status.success());
-    let agy_sandboxed_out = String::from_utf8_lossy(&agy_sandboxed.stdout);
+    assert!(agy_explicit_sandbox.status.success());
+    let agy_explicit_sandbox_out = String::from_utf8_lossy(&agy_explicit_sandbox.stdout);
     assert!(
-        agy_sandboxed_out.contains("ARGS=--settings {\"useG1Credits\":false} --sandbox -p hello")
+        agy_explicit_sandbox_out
+            .contains("ARGS=--settings {\"useG1Credits\":false} --sandbox -p hello")
     );
-    assert!(!agy_sandboxed_out.contains("--dangerously-skip-permissions"));
+    assert!(!agy_explicit_sandbox_out.contains("--dangerously-skip-permissions"));
 
     let agy_sub = run_cli(&["agy", "--account", "ultra-local", "--", "models"]);
     assert!(agy_sub.status.success());
@@ -475,6 +481,7 @@ echo "HOME=$HOME FORCE_FILE=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE SSH=$SSH_CONNECTIO
     assert!(agy_sub_out.contains("ARGS=models"));
     assert!(!agy_sub_out.contains("--settings"));
     assert!(!agy_sub_out.contains("--dangerously-skip-permissions"));
+    std::fs::remove_file(agyctl_home.join("config.json")).unwrap();
 
     // 8. `agyctl resets --json`, `agyctl reset`, `agyctl acp`, `agyctl lease`, `agyctl devices`, `agyctl audit`, `agyctl disconnect`.
     let resets_out = run_cli(&["resets", "--json"]);

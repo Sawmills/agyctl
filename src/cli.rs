@@ -84,9 +84,9 @@ enum Commands {
         /// Authorize Google One AI Premium credit overages (`useG1Credits: true`)
         #[arg(long)]
         allow_overage: bool,
-        /// Allow `agy` to run with sandbox/permission prompts instead of injecting `--dangerously-skip-permissions`
+        /// Opt in to passing `--dangerously-skip-permissions` to `agy` (also configurable via `~/.agyctl/config.json` or `AGYCTL_DANGEROUSLY_SKIP_PERMISSIONS=1`; explicit caller `--sandbox` flags are always preserved)
         #[arg(long)]
-        allow_sandbox: bool,
+        dangerously_skip_permissions: bool,
         /// Maximum automatic failover retries per launch
         #[arg(long, default_value_t = 3)]
         max_recoveries: usize,
@@ -395,7 +395,7 @@ pub async fn run() -> Result<i32> {
             recovery_prompt,
             allow_billing,
             allow_overage,
-            allow_sandbox,
+            dangerously_skip_permissions,
             max_recoveries,
             args,
         } => {
@@ -406,7 +406,7 @@ pub async fn run() -> Result<i32> {
                     recovery_prompt,
                     allow_billing,
                     allow_overage,
-                    allow_sandbox,
+                    dangerously_skip_permissions,
                     max_recoveries,
                     args,
                 },

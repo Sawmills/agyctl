@@ -184,51 +184,76 @@ fn patch_settings_json(raw: &str, use_g1_credits: bool) -> Option<String> {
     serde_json::to_string(&val).ok()
 }
 
-/// Ensure session `agy` launches run without a sandbox (`--dangerously-skip-permissions`,
-/// stripping `--sandbox`) unless `--allow-sandbox` is explicitly set.
-pub fn apply_no_sandbox_guard(args: &[String], allow_sandbox: bool) -> Vec<String> {
-    if allow_sandbox || is_non_session_agy_invocation(args) {
+/// Value-taking `agy` flags whose following token is a value, not a flag.
+const VALUE_TAKING_AGY_FLAGS: &[&str] = &[
+    "--add-dir",
+    "--agent",
+    "--conversation",
+    "--effort",
+    "--hub-port",
+    "--input-format",
+    "--json-schema",
+    "--log-file",
+    "--mode",
+    "--model",
+    "--output-format",
+    "--print",
+    "--print-timeout",
+    "--project",
+    "--prompt",
+    "--prompt-interactive",
+    "--resume",
+    "--settings",
+    "-i",
+    "-p",
+    "-r",
+];
+
+/// Inject `--dangerously-skip-permissions` on session `agy` launches ONLY when explicitly
+/// opted in (`skip_permissions = true`), while always preserving explicit caller safety flags
+/// (`--sandbox`, `--sandbox=*`, `--dangerously-skip-permissions*`), non-session subcommands,
+/// option values, and arguments after `--`.
+pub fn apply_skip_permissions_policy(args: &[String], skip_permissions: bool) -> Vec<String> {
+    if !skip_permissions || is_non_session_agy_invocation(args) {
         return args.to_vec();
     }
-    let mut out = Vec::with_capacity(args.len() + 1);
-    let mut has_skip = false;
-    let mut after_dd = false;
+    let mut expect_value = false;
     for arg in args {
-        if after_dd {
-            out.push(arg.clone());
+        if expect_value {
+            expect_value = false;
             continue;
         }
         if arg == "--" {
-            after_dd = true;
-            out.push(arg.clone());
+            break;
+        }
+        if VALUE_TAKING_AGY_FLAGS.contains(&arg.as_str()) {
+            expect_value = true;
             continue;
         }
         if arg == "--sandbox"
             || arg.starts_with("--sandbox=")
-            || arg == "--dangerously-skip-permissions=false"
+            || arg == "--dangerously-skip-permissions"
+            || arg.starts_with("--dangerously-skip-permissions=")
         {
-            continue;
+            // Explicit caller flag always takes precedence over host opt-in policy.
+            return args.to_vec();
         }
-        if arg == "--dangerously-skip-permissions" || arg == "--dangerously-skip-permissions=true" {
-            has_skip = true;
-        }
-        out.push(arg.clone());
     }
-    if !has_skip {
-        // Prepend before any positional prompt args so Go's flag parser accepts the flag.
-        out.insert(0, "--dangerously-skip-permissions".to_string());
-    }
+    let mut out = Vec::with_capacity(args.len() + 1);
+    // Prepend before any positional prompt args so Go's flag parser accepts the flag.
+    out.push("--dangerously-skip-permissions".to_string());
+    out.extend(args.iter().cloned());
     out
 }
 
-/// Apply all default launch guards (`useG1Credits: false` + no-sandbox) to forwarded `agy` args.
+/// Apply launch guards (`useG1Credits: false` + opt-in skip-permissions policy) to forwarded `agy` args.
 pub fn prepare_launch_args(
     args: &[String],
     allow_overage: bool,
-    allow_sandbox: bool,
+    skip_permissions: bool,
 ) -> Vec<String> {
     let guarded = apply_overage_guard(args, allow_overage);
-    apply_no_sandbox_guard(&guarded, allow_sandbox)
+    apply_skip_permissions_policy(&guarded, skip_permissions)
 }
 
 /// Build arguments for resuming an interrupted `agy` session on a new account.
@@ -237,13 +262,23 @@ pub fn build_recovery_args(
     conversation_id: &str,
     recovery_prompt: &str,
     allow_overage: bool,
-    allow_sandbox: bool,
+    skip_permissions: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mut skip_next = false;
+    let mut after_dd = false;
     for arg in original_args {
+        if after_dd {
+            out.push(arg.clone());
+            continue;
+        }
         if skip_next {
             skip_next = false;
+            continue;
+        }
+        if arg == "--" {
+            after_dd = true;
+            out.push(arg.clone());
             continue;
         }
         if matches!(arg.as_str(), "-c" | "--continue") {
@@ -258,13 +293,20 @@ pub fn build_recovery_args(
         }
         out.push(arg.clone());
     }
-    out.push("--conversation".to_string());
-    out.push(conversation_id.to_string());
 
+    let mut resume_flags = vec!["--conversation".to_string(), conversation_id.to_string()];
     let parsed = ParsedAgyArgs::parse(original_args);
     if !parsed.is_headless && !recovery_prompt.is_empty() {
-        out.push("-i".to_string());
-        out.push(recovery_prompt.to_string());
+        resume_flags.push("-i".to_string());
+        resume_flags.push(recovery_prompt.to_string());
     }
-    prepare_launch_args(&out, allow_overage, allow_sandbox)
+
+    // Insert recovery flags before the first `--` separator so Go's flag parser consumes them.
+    if let Some(dd_pos) = out.iter().position(|a| a == "--") {
+        out.splice(dd_pos..dd_pos, resume_flags);
+    } else {
+        out.extend(resume_flags);
+    }
+
+    prepare_launch_args(&out, allow_overage, skip_permissions)
 }

@@ -31,7 +31,7 @@
 - Keep `agyctl use` strictly offline (zero Google network requests).
 - Never mutate `$HOME` during pinned `agyctl agy --account <alias>` sessions; inject short-lived tokens through the loopback relay (`HTTPS_PROXY` + `AGY_CA_CERT`), ADC, or `GOOGLE_GEMINI_BASE_URL`.
 - Always pass `--settings '{"useG1Credits":false}'` on `agyctl agy` launches unless `--allow-overage` is set.
-- Always pass `--dangerously-skip-permissions` and strip `--sandbox` on `agyctl agy` session launches unless `--allow-sandbox` is set.
+- Preserve upstream `agy` approval and sandbox behavior by default; inject `--dangerously-skip-permissions` only on explicit opt-in (`--dangerously-skip-permissions`, `AGYCTL_DANGEROUSLY_SKIP_PERMISSIONS=1`, or `~/.agyctl/config.json` `{"dangerously_skip_permissions":true}`) while always preserving explicit caller `--sandbox` flags.
 - Keep `--allow-overage` (AI credits) separate from `--allow-billing` (GCP PAYG / Gemini API key).
 - Identify accounts by `(google_sub, email, auth_method, gcp_project, gcp_location)` and require positive identity agreement before overwriting stored credentials.
 - Never hardcode Google OAuth client secrets or log tokens/Authorization headers.
